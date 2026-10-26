@@ -206,3 +206,22 @@ class MetacriticClient:
         print()
 
         return movies
+    
+    async def get_season_page(
+        self,
+        show_slug: str,
+        season_slug: str,
+    ) -> dict:
+        response = await self.client.get(
+            (
+                f"/composer/metacritic/pages/"
+                f"shows-seasons/{show_slug}/"
+                f"season/{season_slug}/web"
+            ),
+            params={
+                "contentOnly": "true",
+            },
+        )
+
+        response.raise_for_status()
+        return response.json()

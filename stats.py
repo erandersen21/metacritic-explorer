@@ -1,3 +1,5 @@
+from datetime import date
+
 from sqlalchemy import func
 
 from metacritic.database import (
@@ -206,3 +208,26 @@ def get_benchmark_population(
 
 if __name__ == "__main__":
     main()
+
+def filter_date_range(
+    df: pd.DataFrame,
+    column: str,
+    start: date,
+    end: date,
+) -> tuple[pd.DataFrame, int]:
+    """Select inclusive exact dates; count rows lacking a valid full date."""
+    if start > end:
+        raise ValueError("Start date must not be after end date.")
+
+    def parse_full_date(value):
+        if not isinstance(value, str) or len(value) != 10:
+            return None
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.isoformat() == value else None
+
+    dates = df[column].map(parse_full_date)
+    mask = dates.map(lambda value: value is not None and start <= value <= end)
+    return df.loc[mask].copy(), int(dates.isna().sum())

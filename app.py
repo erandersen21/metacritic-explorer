@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
@@ -14,6 +14,7 @@ from metacritic.database import (
 from stats import (
     calculate_distribution_stats,
     get_benchmark_population,
+    filter_date_range,
     review_quintile_label,
     score_quintile_label,
 )
@@ -185,6 +186,49 @@ def render_stats_column(
     )
 
 
+def select_date_population(df, date_column, key):
+    """Local-only date controls shared by the TV and movie tabs."""
+    mode = st.radio(
+        "Date mode", ["Single year", "Date range"],
+        horizontal=True, key=f"{key}_date_mode",
+    )
+    years = sorted(df["Year"].dropna().astype(int).unique(), reverse=True)
+    default_year = current_year if current_year in years else (years[0] if years else current_year)
+    if mode == "Single year":
+        selected_year = st.selectbox(
+            "Year", years or [default_year],
+            index=years.index(default_year) if years else 0,
+            key=f"{key}_year",
+        )
+        return df[df["Year"] == selected_year].copy(), selected_year, str(selected_year), False
+
+    start_col, end_col = st.columns(2)
+    with start_col:
+        start = st.date_input(
+            "Start date", value=date(default_year, 1, 1),
+            min_value=date(1, 1, 1), max_value=date(9999, 12, 31),
+            key=f"{key}_start_date",
+        )
+    with end_col:
+        end = st.date_input(
+            "End date", value=date(default_year, 12, 31),
+            min_value=date(1, 1, 1), max_value=date(9999, 12, 31),
+            key=f"{key}_end_date",
+        )
+    label = f"{start:%b} {start.day}, {start.year} – {end:%b} {end.day}, {end.year}"
+    if start > end:
+        st.error("Start date must not be after end date.")
+        return df.iloc[:0].copy(), start.year, label, True
+    population, excluded = filter_date_range(df, date_column, start, end)
+    if excluded:
+        st.caption(
+            f"Excluded {excluded} row(s) from the local {date_column.lower()} "
+            "date data without valid full YYYY-MM-DD dates; "
+            "their inclusion in this range cannot be determined."
+        )
+    return population, start.year, label, True
+
+
 # =========================================================
 # Data controls
 # =========================================================
@@ -322,27 +366,8 @@ with tv_tab:
         # Year selection
         # -------------------------------------------------
 
-        years = sorted(
-            seasons["Year"]
-            .dropna()
-            .astype(int)
-            .unique(),
-            reverse=True,
-        )
-
-        default_year = (
-            current_year
-            if current_year in years
-            else years[0]
-        )
-
-        selected_year = st.selectbox(
-            "Year",
-            years,
-            index=years.index(
-                default_year
-            ),
-            key="tv_year",
+        year_df, selected_year, tv_date_label, tv_range_mode = select_date_population(
+            seasons, "Premiere", "tv",
         )
 
         # -------------------------------------------------
@@ -440,11 +465,6 @@ with tv_tab:
         # -------------------------------------------------
         # Selected-year population
         # -------------------------------------------------
-
-        year_df = seasons[
-            seasons["Year"]
-            == selected_year
-        ].copy()
 
         total_seasons = len(year_df)
 
@@ -651,14 +671,14 @@ with tv_tab:
         # -------------------------------------------------
 
         st.subheader(
-            f"{selected_year} TV Seasons"
+            f"TV Seasons · {tv_date_label}" if tv_range_mode else f"{selected_year} TV Seasons"
         )
 
         st.write(
             f"Showing **{len(year_df)}** seasons. "
             f"**{scored_seasons}** scored seasons "
             f"out of **{total_seasons}** total "
-            f"seasons in {selected_year}."
+            f"seasons in {tv_date_label}."
         )
 
         # -------------------------------------------------
@@ -680,7 +700,7 @@ with tv_tab:
         else:
             st.warning(
                 "A complete five-year benchmark "
-                "is not available for this year. "
+                "is not available for this selection. "
                 "Missing: "
                 + ", ".join(
                     str(year)
@@ -694,17 +714,17 @@ with tv_tab:
         # -------------------------------------------------
 
         with st.expander(
-            f"{selected_year} TV season "
+            f"{tv_date_label} TV season "
             "distribution statistics",
             expanded=False,
         ):
             st.subheader(
-                f"{selected_year} distribution"
+                f"{tv_date_label} distribution"
             )
 
             if (
-                selected_year
-                == current_year
+                not tv_range_mode
+                and selected_year == current_year
                 and tv_current_score_stats
                 and tv_current_score_stats[
                     "count"
@@ -825,30 +845,8 @@ with movies_tab:
         # Year selection
         # -------------------------------------------------
 
-        movie_years = sorted(
-            movies["Year"]
-            .dropna()
-            .astype(int)
-            .unique(),
-            reverse=True,
-        )
-
-        default_movie_year = (
-            current_year
-            if current_year
-            in movie_years
-            else movie_years[0]
-        )
-
-        selected_movie_year = (
-            st.selectbox(
-                "Year",
-                movie_years,
-                index=movie_years.index(
-                    default_movie_year
-                ),
-                key="movie_year",
-            )
+        movie_df, selected_movie_year, movie_date_label, movie_range_mode = select_date_population(
+            movies, "Release", "movie",
         )
 
         # -------------------------------------------------
@@ -943,11 +941,6 @@ with movies_tab:
         # -------------------------------------------------
         # Selected-year population
         # -------------------------------------------------
-
-        movie_df = movies[
-            movies["Year"]
-            == selected_movie_year
-        ].copy()
 
         total_movies = len(
             movie_df
@@ -1151,14 +1144,14 @@ with movies_tab:
         # -------------------------------------------------
 
         st.subheader(
-            f"{selected_movie_year} Movies"
+            f"Movies · {movie_date_label}" if movie_range_mode else f"{selected_movie_year} Movies"
         )
 
         st.write(
             f"Showing **{len(movie_df)}** movies. "
             f"**{scored_movies}** scored movies "
             f"out of **{total_movies}** total "
-            f"movies in {selected_movie_year}."
+            f"movies in {movie_date_label}."
         )
 
         # -------------------------------------------------
@@ -1176,7 +1169,7 @@ with movies_tab:
         else:
             st.warning(
                 "A complete five-year benchmark "
-                "is not available for this year. "
+                "is not available for this selection. "
                 "Missing: "
                 + ", ".join(
                     str(year)
@@ -1190,17 +1183,17 @@ with movies_tab:
         # -------------------------------------------------
 
         with st.expander(
-            f"{selected_movie_year} movie "
+            f"{movie_date_label} movie "
             "distribution statistics",
             expanded=False,
         ):
             st.subheader(
-                f"{selected_movie_year} distribution"
+                f"{movie_date_label} distribution"
             )
 
             if (
-                selected_movie_year
-                == current_year
+                not movie_range_mode
+                and selected_movie_year == current_year
                 and current_score_stats
                 and current_score_stats[
                     "count"

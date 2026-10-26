@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import re
 from datetime import datetime, timedelta
 
 import httpx
@@ -27,13 +28,119 @@ RETRYABLE_STATUS_CODES = {
     504,
 }
 
+FULL_DATE_PATTERN = re.compile(
+    r"^\d{4}-\d{2}-\d{2}$"
+)
+
+MONTH_DATE_PATTERN = re.compile(
+    r"^\d{4}-\d{2}$"
+)
+
+YEAR_DATE_PATTERN = re.compile(
+    r"^\d{4}$"
+)
+
+
+def date_precision(
+    value: str | None,
+) -> int:
+    if not isinstance(value, str) or not value:
+        return 0
+
+    if FULL_DATE_PATTERN.fullmatch(value):
+        return 3
+
+    if MONTH_DATE_PATTERN.fullmatch(value):
+        return 2
+
+    if YEAR_DATE_PATTERN.fullmatch(value):
+        return 1
+
+    return 0
+
+
+def is_full_date(
+    value: str | None,
+) -> bool:
+    return date_precision(value) == 3
+
+
+def extract_season_release_date(
+    page: dict,
+) -> str | None:
+    components = page.get("components") or []
+    if not isinstance(components, list):
+        return None
+
+    def component_item(component):
+        if not isinstance(component, dict):
+            return {}
+        data = component.get("data")
+        if not isinstance(data, dict):
+            return {}
+        item = data.get("item")
+        return item if isinstance(item, dict) else {}
+
+    if components:
+        release_date = component_item(components[0]).get("releaseDate")
+        if is_full_date(release_date):
+            return release_date
+
+    # Only episode one is evidence of the premiere; later episodes are not.
+    for component in components:
+        episodes = component_item(component).get("episodes")
+        if not isinstance(episodes, list) or not episodes:
+            continue
+        episode = episodes[0]
+        if not isinstance(episode, dict):
+            continue
+        release_date = episode.get("releaseDate")
+        if is_full_date(release_date):
+            return release_date
+    return None
+
+
 def save_show_seasons(
     session,
     show: ShowRecord,
     result,
+    enriched_dates: dict[int, str]
+    | None = None,
 ) -> int:
+    if enriched_dates is None:
+        enriched_dates = {}
+
     for season in result.data.items:
         score = season.critic_score_summary
+
+        premiere_date = (
+            enriched_dates.get(season.id)
+            or season.premiere_date
+        )
+
+        # Never overwrite a precise date we already
+        # discovered with a less precise value from
+        # /seasons/web on a future refresh.
+        if not is_full_date(
+            premiere_date
+        ):
+            existing = session.get(
+                SeasonRecord,
+                season.id,
+            )
+
+            if (
+                existing is not None
+                and date_precision(
+                    existing.premiere_date
+                )
+                > date_precision(
+                    premiere_date
+                )
+            ):
+                premiere_date = (
+                    existing.premiere_date
+                )
 
         record = SeasonRecord(
             id=season.id,
@@ -41,7 +148,7 @@ def save_show_seasons(
             show_slug=show.slug,
             season_number=season.season_number,
             season_slug=season.season_slug,
-            premiere_date=season.premiere_date,
+            premiere_date=premiere_date,
             metascore=(
                 score.score
                 if score else None
@@ -90,11 +197,50 @@ async def fetch_show_seasons(
                     slug
                 )
 
+                enriched_dates = {}
+
+                for season in result.data.items:
+                    if is_full_date(
+                        season.premiere_date
+                    ):
+                        continue
+
+                    if not season.season_slug:
+                        continue
+
+                    try:
+                        page = await mc.get_season_page(
+                            slug,
+                            season.season_slug,
+                        )
+
+                        enriched_date = (
+                            extract_season_release_date(
+                                page
+                            )
+                        )
+
+                        if enriched_date:
+                            enriched_dates[
+                                season.id
+                            ] = enriched_date
+
+                    except Exception as error:
+                        # A failed enrichment should not make
+                        # the entire show's refresh fail.
+                        print(
+                            f"  ! Could not enrich "
+                            f"{title} "
+                            f"{season.season_slug}: "
+                            f"{type(error).__name__}"
+                        )
+
                 return {
                     "show_id": show_id,
                     "title": title,
                     "slug": slug,
                     "result": result,
+                    "enriched_dates": enriched_dates,
                     "status": 200,
                     "error": None,
                 }
@@ -202,6 +348,7 @@ async def refresh_show_batch(
                     session,
                     show,
                     fetched["result"],
+                    fetched["enriched_dates"],
                 )
 
                 success_count += 1
@@ -210,6 +357,17 @@ async def refresh_show_batch(
                     f"  ✓ Saved/updated "
                     f"{count} seasons"
                 )
+
+                enriched_count = len(
+                    fetched["enriched_dates"]
+                )
+
+                if enriched_count:
+                    print(
+                        f"  + Enriched "
+                        f"{enriched_count} "
+                        f"partial premiere date(s)"
+                    )
 
             except Exception as error:
                 session.rollback()
@@ -750,6 +908,84 @@ async def sync_movie_range(
 
         await sync_movies(year)
 
+async def fetch_backfill_date(mc, season_id, show_slug, season_slug):
+    """Fetch one season date, retrying transient backend failures."""
+    for attempt in range(TV_REFRESH_RETRIES + 1):
+        try:
+            page = await mc.get_season_page(
+                canonicalize_slug(show_slug), season_slug,
+            )
+            return season_id, extract_season_release_date(page), None
+        except (httpx.HTTPStatusError, httpx.RequestError) as error:
+            retryable = (
+                isinstance(error, httpx.RequestError)
+                or error.response.status_code in RETRYABLE_STATUS_CODES
+            )
+            if retryable and attempt < TV_REFRESH_RETRIES:
+                await asyncio.sleep(2 ** attempt)
+                continue
+            return season_id, None, error
+        except Exception as error:
+            return season_id, None, error
+
+
+async def backfill_dates(start_year: int, end_year: int):
+    """Enrich known partial TV dates in an inclusive year range."""
+    if not 1 <= start_year <= end_year <= 9999:
+        raise ValueError("Years must satisfy 1 <= START_YEAR <= END_YEAR <= 9999.")
+
+    init_db()
+    with SessionLocal() as session:
+        rows = session.query(
+            SeasonRecord.id,
+            SeasonRecord.show_slug,
+            SeasonRecord.season_slug,
+            SeasonRecord.premiere_date,
+        ).order_by(SeasonRecord.id).all()
+
+    candidates = [
+        (row.id, row.show_slug, row.season_slug)
+        for row in rows
+        if date_precision(row.premiere_date) in (1, 2)
+        and start_year <= int(row.premiere_date[:4]) <= end_year
+        and row.show_slug and row.season_slug
+    ]
+    counts = {"updated": 0, "unchanged": 0, "failed": 0}
+    print(f"Backfilling {len(candidates)} partial TV season date(s).")
+    mc = MetacriticClient()
+    try:
+        # Bounded batches also bound task creation. Workers never use a Session.
+        for offset in range(0, len(candidates), TV_REFRESH_CONCURRENCY):
+            results = await asyncio.gather(*(
+                fetch_backfill_date(mc, *candidate)
+                for candidate in candidates[offset:offset + TV_REFRESH_CONCURRENCY]
+            ))
+            for season_id, enriched_date, error in results:
+                if error is not None:
+                    counts["failed"] += 1
+                    print(f"  ! Season {season_id}: {type(error).__name__}: {error}")
+                    continue
+                with SessionLocal() as session:
+                    record = session.get(SeasonRecord, season_id)
+                    if (
+                        record is not None
+                        and date_precision(enriched_date)
+                        > date_precision(record.premiere_date)
+                    ):
+                        record.premiere_date = enriched_date
+                        session.commit()
+                        counts["updated"] += 1
+                    else:
+                        counts["unchanged"] += 1
+            print(f"Processed {min(offset + TV_REFRESH_CONCURRENCY, len(candidates))}/{len(candidates)}")
+    finally:
+        await mc.close()
+    print("Backfill complete: " + ", ".join(
+        f"{count} {name}" for name, count in counts.items()
+    ))
+    return counts
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
 
@@ -810,13 +1046,31 @@ def parse_args():
         help="Sync movies for an inclusive range of years",
     )
 
-    return parser.parse_args()
+    parser.add_argument(
+        "--backfill-dates",
+        nargs=2,
+        type=int,
+        metavar=("START_YEAR", "END_YEAR"),
+        help="Enrich partial TV season dates in an inclusive year range",
+    )
+
+    args = parser.parse_args()
+    if args.backfill_dates is not None:
+        start_year, end_year = args.backfill_dates
+        if not 1 <= start_year <= end_year <= 9999:
+            parser.error("Years must satisfy 1 <= START_YEAR <= END_YEAR <= 9999.")
+        if args.refresh or args.refresh_year is not None or args.movies_year is not None or args.movies_range is not None:
+            parser.error("--backfill-dates cannot be combined with other sync modes")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
 
-    if args.movies_range is not None:
+    if args.backfill_dates is not None:
+        asyncio.run(backfill_dates(*args.backfill_dates))
+
+    elif args.movies_range is not None:
         start_year, end_year = args.movies_range
 
         asyncio.run(
