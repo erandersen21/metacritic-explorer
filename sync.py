@@ -1,25 +1,57 @@
 import argparse
 import asyncio
 import re
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
+from threading import Lock
+from time import perf_counter
 
 import httpx
+from sqlalchemy import and_, case, event, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from metacritic.client import MetacriticClient
-from metacritic.aliases import canonicalize_slug
-from metacritic.discovery import discover_calendar_shows
+from metacritic.aliases import SLUG_ALIASES, canonicalize_slug
+from metacritic.discovery import SEASON_URL_PATTERN, discover_calendar_shows
 from metacritic.database import (
+    DateEnrichmentRecord,
     SessionLocal,
     SeasonRecord,
     ShowRecord,
     init_db,
+    refresh_now,
     MovieRecord
 )
 
 TV_REFRESH_CONCURRENCY = 5
 TV_REFRESH_RETRIES = 2
+TV_WRITE_BATCH = 20
+LOOKUP_BATCH = 500
+UPSERT_BATCH = 75
 TV_REFRESH_FRESHNESS_HOURS = 6
 
+active_refresh_metrics = ContextVar("active_refresh_metrics", default=None)
+refresh_listener_lock = Lock()
+
+
+def database_counter(name):
+    def record(*args):
+        metrics = active_refresh_metrics.get()
+        if metrics is not None:
+            metrics.database[name] += 1
+    return record
+
+
+DATABASE_EVENTS = (
+    ("before_cursor_execute", database_counter("statements")),
+    ("commit", database_counter("commits")),
+    ("rollback", database_counter("rollbacks")),
+    ("checkout", database_counter("checkouts")),
+    ("connect", database_counter("connects")),
+)
 RETRYABLE_STATUS_CODES = {
     429,
     500,
@@ -39,6 +71,55 @@ MONTH_DATE_PATTERN = re.compile(
 YEAR_DATE_PATTERN = re.compile(
     r"^\d{4}$"
 )
+
+
+class RefreshMetrics:
+    """Request timings are cumulative service time, not parallel wall time."""
+    def __init__(self):
+        self.seconds = defaultdict(float)
+        self.requests = defaultdict(int)
+        self.started = perf_counter()
+        self.originals = {}
+        self.database = dict(statements=0, commits=0, rollbacks=0, checkouts=0, connects=0)
+
+    @contextmanager
+    def stage(self, name):
+        started = perf_counter()
+        try:
+            yield
+        finally:
+            self.seconds[name] += perf_counter() - started
+
+    @contextmanager
+    def track_database(self, bind):
+        # Keep the listeners installed so overlapping refreshes never remove
+        # a callback while another thread is dispatching database events.
+        with refresh_listener_lock:
+            for name, callback in DATABASE_EVENTS:
+                if not event.contains(bind, name, callback):
+                    event.listen(bind, name, callback)
+        token = active_refresh_metrics.set(self)
+        try:
+            yield
+        finally:
+            active_refresh_metrics.reset(token)
+
+    async def call(self, stage, function, *args, **kwargs):
+        started = perf_counter()
+        self.requests[stage] += 1
+        try:
+            return await function(*args, **kwargs)
+        finally:
+            self.seconds[stage] += perf_counter() - started
+
+    def instrument(self, client):
+        for name, stage in [("get_article", "calendar"), ("get_show", "show_discovery"),
+                            ("get_seasons", "season_lists"), ("get_season_page", "enrichment")]:
+            original = getattr(client, name)
+            self.originals[name] = original
+            async def wrapped(*args, _stage=stage, _original=original, **kwargs):
+                return await self.call(_stage, _original, *args, **kwargs)
+            setattr(client, name, wrapped)
 
 
 def date_precision(
@@ -100,85 +181,95 @@ def extract_season_release_date(
     return None
 
 
-def save_show_seasons(
-    session,
-    show: ShowRecord,
-    result,
-    enriched_dates: dict[int, str]
-    | None = None,
-) -> int:
-    if enriched_dates is None:
-        enriched_dates = {}
+def batches(values, size):
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
 
-    for season in result.data.items:
-        score = season.critic_score_summary
 
-        premiere_date = (
-            enriched_dates.get(season.id)
-            or season.premiere_date
+def bulk_upsert(session, model, rows, overrides=None):
+    table = model.__table__
+    insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    key = list(table.primary_key.columns)
+    for chunk in batches(rows, UPSERT_BATCH):
+        statement = insert(table).values(chunk)
+        updates = {name: statement.excluded[name] for name in chunk[0]
+                   if name not in table.primary_key.columns}
+        if overrides:
+            updates.update(overrides(table, statement.excluded))
+        changed = or_(*(table.c[name].is_distinct_from(value) for name, value in updates.items()))
+        session.execute(statement.on_conflict_do_update(
+            index_elements=key, set_=updates, where=changed,
+        ))
+
+
+def keep_precise_date(table, excluded):
+    def precision(column):
+        return case(
+            (and_(func.length(column) == 10, column.regexp_match(FULL_DATE_PATTERN.pattern)), 3),
+            (and_(func.length(column) == 7, column.regexp_match(MONTH_DATE_PATTERN.pattern)), 2),
+            (and_(func.length(column) == 4, column.regexp_match(YEAR_DATE_PATTERN.pattern)), 1),
+            else_=0,
         )
+    return {"premiere_date": case(
+        (precision(table.c.premiere_date) > precision(excluded.premiere_date),
+         table.c.premiere_date),
+        else_=excluded.premiere_date,
+    )}
 
-        # Never overwrite a precise date we already
-        # discovered with a less precise value from
-        # /seasons/web on a future refresh.
-        if not is_full_date(
-            premiere_date
-        ):
-            existing = session.get(
-                SeasonRecord,
-                season.id,
+
+def write_season_rows(session, results, now):
+    seasons = {}
+    attempts = {}
+    for show_id, slug, result, enriched, checked in results:
+        for season in result.data.items:
+            score = season.critic_score_summary
+            date = enriched.get(season.id) or season.premiere_date
+            previous = seasons.get(season.id)
+            if previous and date_precision(previous["premiere_date"]) > date_precision(date):
+                date = previous["premiere_date"]
+            seasons[season.id] = dict(
+                id=season.id, show_id=show_id, show_slug=slug, season_number=season.season_number,
+                season_slug=season.season_slug, premiere_date=date,
+                metascore=score.score if score else None,
+                review_count=score.review_count if score else None,
+                positive_count=score.positive_count if score else None,
+                neutral_count=score.neutral_count if score else None,
+                negative_count=score.negative_count if score else None,
             )
+        attempts.update({season_id: dict(season_id=season_id, source_date=date, checked_at=now)
+                         for season_id, date in checked.items()})
+    # A deterministic key order reduces lock conflicts between overlapping refreshes.
+    bulk_upsert(session, SeasonRecord, [seasons[key] for key in sorted(seasons)], keep_precise_date)
+    bulk_upsert(session, DateEnrichmentRecord, [attempts[key] for key in sorted(attempts)])
 
-            if (
-                existing is not None
-                and date_precision(
-                    existing.premiere_date
-                )
-                > date_precision(
-                    premiere_date
-                )
-            ):
-                premiere_date = (
-                    existing.premiere_date
-                )
 
-        record = SeasonRecord(
-            id=season.id,
-            show_id=show.id,
-            show_slug=show.slug,
-            season_number=season.season_number,
-            season_slug=season.season_slug,
-            premiere_date=premiere_date,
-            metascore=(
-                score.score
-                if score else None
-            ),
-            review_count=(
-                score.review_count
-                if score else None
-            ),
-            positive_count=(
-                score.positive_count
-                if score else None
-            ),
-            neutral_count=(
-                score.neutral_count
-                if score else None
-            ),
-            negative_count=(
-                score.negative_count
-                if score else None
-            ),
-        )
-
-        session.merge(record)
-
-    show.seasons_fetched = True
-    show.seasons_last_fetched = datetime.now()
-
+def save_show_seasons(session, show, result, enriched_dates=None,
+                      enrichment_attempts=None, mark_refreshed=True):
+    now = refresh_now()
+    write_season_rows(session, [(show.id, show.slug, result, enriched_dates or {},
+                                 enrichment_attempts or {})], now)
+    if mark_refreshed:
+        show.seasons_fetched = True
+        show.seasons_last_fetched = now
     session.commit()
-
+    # Core upserts bypass the ORM identity map, including for legacy callers.
+    for record in list(session.identity_map.values()):
+        if isinstance(record, (SeasonRecord, DateEnrichmentRecord)):
+            session.expire(record)
     return len(result.data.items)
+
+
+async def refresh_database(function, *args):
+    # SQLite in-memory databases may be scoped to the caller's thread.
+    # Each PostgreSQL worker opens and closes its own Session.
+    if SessionLocal.kw["bind"].dialect.name == "postgresql":
+        worker = asyncio.create_task(asyncio.to_thread(function, *args))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+    return function(*args)
 
 
 async def fetch_show_seasons(
@@ -187,6 +278,8 @@ async def fetch_show_seasons(
     show_id: int,
     title: str,
     slug: str,
+    date_cache=None,
+    force=False,
 ):
     async with semaphore:
         for attempt in range(
@@ -198,6 +291,8 @@ async def fetch_show_seasons(
                 )
 
                 enriched_dates = {}
+                enrichment_attempts = {}
+                enrichment_failed = False
 
                 for season in result.data.items:
                     if is_full_date(
@@ -208,6 +303,13 @@ async def fetch_show_seasons(
                     if not season.season_slug:
                         continue
 
+                    cached = (date_cache or {}).get(season.id)
+                    if cached and not force:
+                        precise, source, checked = cached
+                        if is_full_date(precise):
+                            continue
+                        if source == season.premiere_date and checked and refresh_now() - checked < timedelta(days=30):
+                            continue
                     try:
                         page = await mc.get_season_page(
                             slug,
@@ -220,14 +322,15 @@ async def fetch_show_seasons(
                             )
                         )
 
+                        enrichment_attempts[season.id] = season.premiere_date
                         if enriched_date:
                             enriched_dates[
                                 season.id
                             ] = enriched_date
 
                     except Exception as error:
-                        # A failed enrichment should not make
-                        # the entire show's refresh fail.
+                        enrichment_failed = True
+                        # Save useful data, but leave the show due for retry.
                         print(
                             f"  ! Could not enrich "
                             f"{title} "
@@ -241,6 +344,8 @@ async def fetch_show_seasons(
                     "slug": slug,
                     "result": result,
                     "enriched_dates": enriched_dates,
+                    "enrichment_attempts": enrichment_attempts,
+                    "enrichment_failed": enrichment_failed,
                     "status": 200,
                     "error": None,
                 }
@@ -289,132 +394,106 @@ async def fetch_show_seasons(
                 }
 
 
-async def refresh_show_batch(
-    session,
-    mc: MetacriticClient,
-    shows: list[ShowRecord],
-) -> tuple[int, int]:
-    semaphore = asyncio.Semaphore(
-        TV_REFRESH_CONCURRENCY
-    )
+def load_date_cache(show_ids):
+    cache = {}
+    with SessionLocal() as session:
+        for chunk in batches(show_ids, LOOKUP_BATCH):
+            rows = session.execute(select(
+                SeasonRecord.id, SeasonRecord.premiere_date,
+                DateEnrichmentRecord.source_date, DateEnrichmentRecord.checked_at,
+            ).outerjoin(DateEnrichmentRecord).where(SeasonRecord.show_id.in_(chunk)))
+            cache.update({season_id: (premiere, source, checked)
+                          for season_id, premiere, source, checked in rows})
+    return cache
 
+
+def commit_show_batch(fetched):
+    ids = sorted({item["show_id"] for item in fetched})
+    with SessionLocal.begin() as session:
+        shows = dict(session.execute(select(ShowRecord.id, ShowRecord.slug)
+                     .where(ShowRecord.id.in_(ids)).order_by(ShowRecord.id).with_for_update()).all())
+        now = refresh_now()
+        write_season_rows(session, [
+            (item["show_id"], shows[item["show_id"]], item["result"],
+             item["enriched_dates"], item["enrichment_attempts"])
+            for item in fetched if item["show_id"] in shows
+        ], now)
+        refreshed = [item["show_id"] for item in fetched
+                     if item["show_id"] in shows and not item["enrichment_failed"]]
+        if refreshed:
+            session.execute(update(ShowRecord).where(ShowRecord.id.in_(refreshed))
+                            .values(seasons_fetched=True, seasons_last_fetched=now))
+    return set(shows)
+
+
+def persist_show_batch(fetched):
+    try:
+        return commit_show_batch(fetched)
+    except Exception as error:
+        print(f"  ✗ Database error: {type(error).__name__}")
+        if len(fetched) == 1:
+            return set()
+        # The failed transaction has rolled back. Keep saving valid shows, as
+        # with the old per-show transactions, without spending a savepoint per show.
+        saved = set()
+        for item in fetched:
+            saved.update(persist_show_batch([item]))
+        return saved
+
+
+async def refresh_show_batch(mc, shows, metrics, force=False, progress=None):
+    if not shows:
+        return 0, 0
+
+    with metrics.stage("date_cache_load"):
+        date_cache = await refresh_database(load_date_cache, [show.id for show in shows])
+    semaphore = asyncio.Semaphore(TV_REFRESH_CONCURRENCY)
     tasks = [
-        asyncio.create_task(
-            fetch_show_seasons(
-                mc=mc,
-                semaphore=semaphore,
-                show_id=show.id,
-                title=show.title,
-                slug=show.slug,
-            )
-        )
+        asyncio.create_task(fetch_show_seasons(
+            mc, semaphore, show.id, show.title, show.slug, date_cache, force
+        ))
         for show in shows
     ]
 
-    success_count = 0
-    failure_count = 0
+    success_count = failure_count = 0
+    pending = []
 
-    total = len(tasks)
-
-    for index, task in enumerate(
-        asyncio.as_completed(tasks),
-        start=1,
-    ):
-        fetched = await task
-
-        print(
-            f"[{index}/{total}] "
-            f"{fetched['title']}"
-        )
-
-        show = session.get(
-            ShowRecord,
-            fetched["show_id"],
-        )
-
-        if show is None:
+    async def flush():
+        nonlocal success_count, failure_count
+        with metrics.stage("database_writes"):
+            saved = await refresh_database(persist_show_batch, pending)
+        for item in pending:
+            if item["show_id"] in saved:
+                metrics.requests["enriched_dates"] += len(item["enriched_dates"])
+                if not item["enrichment_failed"]:
+                    success_count += 1
+                    continue
             failure_count += 1
+        pending.clear()
 
-            print(
-                "  ✗ Show disappeared "
-                "from local database"
-            )
+    try:
+        with metrics.stage("season_refresh_wall"):
+            for index, task in enumerate(asyncio.as_completed(tasks), 1):
+                fetched = await task
+                if progress:
+                    progress(f"TV shows: {index}/{len(tasks)} — {fetched['title']}")
+                if fetched["status"] == 200:
+                    pending.append(fetched)
+                    if len(pending) == TV_WRITE_BATCH:
+                        await flush()
+                else:
+                    failure_count += 1
+                    status = fetched["status"] or type(fetched["error"]).__name__
+                    print(f"  ✗ {fetched['title']}: {status}")
+            if pending:
+                await flush()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
-            continue
-
-        if fetched["status"] == 200:
-            try:
-                count = save_show_seasons(
-                    session,
-                    show,
-                    fetched["result"],
-                    fetched["enriched_dates"],
-                )
-
-                success_count += 1
-
-                print(
-                    f"  ✓ Saved/updated "
-                    f"{count} seasons"
-                )
-
-                enriched_count = len(
-                    fetched["enriched_dates"]
-                )
-
-                if enriched_count:
-                    print(
-                        f"  + Enriched "
-                        f"{enriched_count} "
-                        f"partial premiere date(s)"
-                    )
-
-            except Exception as error:
-                session.rollback()
-                failure_count += 1
-
-                print(
-                    f"  ✗ Database error: "
-                    f"{type(error).__name__}: "
-                    f"{error}"
-                )
-
-        elif fetched["status"] == 404:
-            show.seasons_fetched = True
-            show.seasons_last_fetched = (
-                datetime.now()
-            )
-
-            session.commit()
-
-            success_count += 1
-
-            print(
-                "  - No season list (404)"
-            )
-
-        else:
-            failure_count += 1
-
-            if fetched["status"] is not None:
-                print(
-                    f"  ✗ HTTP "
-                    f"{fetched['status']}"
-                )
-
-            else:
-                error = fetched["error"]
-
-                print(
-                    f"  ✗ "
-                    f"{type(error).__name__}: "
-                    f"{error}"
-                )
-
-    return (
-        success_count,
-        failure_count,
-    )
+    return success_count, failure_count
 
 
 async def sync_seasons(
@@ -499,7 +578,7 @@ async def sync_seasons(
 
                     if status == 404:
                         show.seasons_fetched = True
-                        show.seasons_last_fetched = datetime.now()
+                        show.seasons_last_fetched = refresh_now()
 
                         session.commit()
 
@@ -523,242 +602,184 @@ async def sync_seasons(
         await mc.close()
 
 
-async def ensure_show_exists(
-    session,
-    mc: MetacriticClient,
-    slug: str,
-) -> ShowRecord | None:
-    slug = canonicalize_slug(slug)
+def calendar_shows(slugs):
+    with SessionLocal() as session:
+        return {
+            show.slug: show
+            for chunk in batches(slugs, LOOKUP_BATCH)
+            for show in session.scalars(select(ShowRecord).where(ShowRecord.slug.in_(chunk)))
+        }
 
-    existing = (
-        session.query(ShowRecord)
-        .filter(ShowRecord.slug == slug)
-        .one_or_none()
-    )
 
-    if existing:
-        return existing
-
-    try:
-        data = await mc.get_show(slug)
-        item = data["data"]["item"]
-
-        show = ShowRecord(
-            id=item["id"],
-            title=item["title"],
-            slug=item["slug"],
+def store_discovered_show(item):
+    with SessionLocal.begin() as session:
+        bulk_upsert(session, ShowRecord, [dict(
+            id=item["id"], title=item["title"], slug=item["slug"],
             premiere_year=item.get("premiereYear"),
-        )
-
-        session.merge(show)
-        session.commit()
-
+        )])
         return session.get(ShowRecord, item["id"])
 
-    except Exception as error:
-        session.rollback()
 
-        print(
-            f"  ✗ Could not add {slug}: "
-            f"{type(error).__name__}: {error}"
+def select_refresh_shows(years, candidates, calendar_urls, limit, force):
+    candidates = candidates.copy()
+    year_show_ids = set()
+    memberships = 0
+    with SessionLocal() as session:
+        prefix = func.substr(SeasonRecord.premiere_date, 1, 4)
+        queries = [
+            select(ShowRecord, prefix).join(SeasonRecord).where(prefix.in_(chunk)).distinct()
+            for chunk in batches([str(year) for year in years if len(str(year)) == 4], LOOKUP_BATCH)
+        ]
+        # Retain the legacy prefix match for unusual, non-four-digit CLI years.
+        queries.extend(
+            select(ShowRecord, func.min(SeasonRecord.premiere_date)).join(SeasonRecord)
+            .where(SeasonRecord.premiere_date.like(f"{year}%")).group_by(ShowRecord.id)
+            for year in years if len(str(year)) != 4
         )
+        for query in queries:
+            for show, _ in session.execute(query):
+                memberships += 1
+                year_show_ids.add(show.id)
+                candidates[show.id] = show
 
-        return None
+        latest = {}
+        advertised = set()
+        if not force and candidates:
+            for chunk in batches(sorted(candidates), LOOKUP_BATCH):
+                latest.update(session.execute(select(
+                    SeasonRecord.show_id, func.max(SeasonRecord.premiere_date),
+                ).where(SeasonRecord.show_id.in_(chunk)).group_by(SeasonRecord.show_id)).all())
 
-
-async def refresh(
-    year: int,
-    limit: int | None = None,
-    force: bool = False,
-):
-    init_db()
-    mc = MetacriticClient()
-
-    try:
-        with SessionLocal() as session:
-            print("Discovering current TV calendar...")
-
-            discovery = await discover_calendar_shows(mc)
-
-            calendar_slugs = discovery["show_slugs"]
-
-            print(
-                f"Found {len(discovery['current_urls'])} "
-                f"current calendar season URLs."
-            )
-
-            print(
-                f"Found {len(discovery['archive_urls'])} "
-                f"archive season URLs."
-            )
-
-            print(
-                f"Found {len(calendar_slugs)} "
-                f"unique calendar shows.\n"
-            )
-
-            # -------------------------
-            # Make sure every calendar
-            # show exists locally.
-            # -------------------------
-
-            before_count = session.query(
-                ShowRecord
-            ).count()
-
-            calendar_shows = {}
-
-            for slug in sorted(calendar_slugs):
-                show = await ensure_show_exists(
-                    session,
-                    mc,
-                    slug,
-                )
-
-                if show is not None:
-                    calendar_shows[show.id] = show
-
-
-            after_count = session.query(
-                ShowRecord
-            ).count()
-
-            print(
-                f"New shows added from calendar: "
-                f"{after_count - before_count}"
-            )
-
-            # -------------------------
-            # Find every show for which
-            # we already know about a
-            # season in the requested year.
-            # -------------------------
-
-            year_shows = (
-                session.query(ShowRecord)
-                .join(
-                    SeasonRecord,
-                    SeasonRecord.show_id
-                    == ShowRecord.id,
-                )
-                .filter(
-                    SeasonRecord.premiere_date.like(
-                        f"{year}%"
-                    )
-                )
-                .distinct()
-                .all()
-            )
-
-            # Union calendar discoveries
-            # with known shows from this year.
-            shows_to_refresh = {
-                show.id: show
-                for show in year_shows
+            advertised_keys = {
+                (canonicalize_slug(match[1]), match[2])
+                for url in calendar_urls
+                if (match := SEASON_URL_PATTERN.fullmatch(url))
             }
+            slugs = {slug for slug, _ in advertised_keys}
+            slugs.update(alias for alias in SLUG_ALIASES if canonicalize_slug(alias) in slugs)
+            for chunk in batches(sorted(slugs), LOOKUP_BATCH):
+                known = session.execute(select(SeasonRecord.show_slug, SeasonRecord.season_slug)
+                                        .where(SeasonRecord.show_slug.in_(chunk)).distinct())
+                advertised_keys.difference_update((canonicalize_slug(slug), season) for slug, season in known)
+            advertised = {slug for slug, _ in advertised_keys}
 
-            shows_to_refresh.update(
-                calendar_shows
-            )
+        now = refresh_now()
+        shows = sorted(
+            (show for show in candidates.values() if needs_refresh(
+                show, None if show.slug in advertised else latest.get(show.id), now, force
+            )), key=lambda show: show.id,
+        )
+    available = len(shows)
+    if limit is not None:
+        shows = shows[:limit]
+    return shows, len(candidates), len(candidates) - available, available - len(shows), memberships - len(year_show_ids)
 
-            all_shows = list(
-                shows_to_refresh.values()
-            )
 
-            if force:
-                shows = all_shows
-                skipped_count = 0
-            else:
-                fresh_cutoff = (
-                    datetime.now()
-                    - timedelta(
-                        hours=TV_REFRESH_FRESHNESS_HOURS
-                    )
+def freshness_window(premiere, now):
+    # Partial dates use the latest possible day, avoiding premature aging.
+    import calendar
+    try:
+        if len(premiere) == 4:
+            premiere += "-12-31"
+        elif len(premiere) == 7:
+            year, month = map(int, premiere.split("-"))
+            premiere += f"-{calendar.monthrange(year, month)[1]:02d}"
+        age = (now.date() - datetime.strptime(premiere, "%Y-%m-%d").date()).days
+    except (ValueError, TypeError):
+        age = 0
+    if age <= 30:
+        return timedelta(hours=6)
+    if age <= 90:
+        return timedelta(hours=24)
+    if age <= 365:
+        return timedelta(days=7)
+    return timedelta(days=30)
+
+
+def needs_refresh(show, premiere, now, force=False):
+    return (force or not show.seasons_fetched or show.seasons_last_fetched is None
+            or now - show.seasons_last_fetched >= freshness_window(premiere, now))
+
+
+async def refresh(year: int, limit=None, force=False, years=None, progress=None):
+    years = sorted(set(years if years is not None else [year]))
+    if not years:
+        raise ValueError("Select at least one year")
+    metrics = RefreshMetrics()
+    mc = MetacriticClient()
+    metrics.instrument(mc)
+    try:
+        with metrics.track_database(SessionLocal.kw["bind"]):
+            with metrics.stage("schema_initialization"):
+                await refresh_database(init_db)
+            with metrics.stage("calendar_discovery"):
+                if progress:
+                    progress("TV: discovering premiere calendars…")
+                discovery = await discover_calendar_shows(mc)
+
+            candidates = {}
+            discovery_failures = 0
+            with metrics.stage("show_discovery_total"):
+                slugs = sorted({canonicalize_slug(slug) for slug in discovery["show_slugs"]})
+                with metrics.stage("calendar_show_lookup"):
+                    known = await refresh_database(calendar_shows, slugs)
+                for slug in slugs:
+                    show = known.get(slug)
+                    if show is None:
+                        try:
+                            response = await mc.get_show(slug)
+                            with metrics.stage("discovered_show_writes"):
+                                show = await refresh_database(store_discovered_show, response["data"]["item"])
+                            known[show.slug] = show
+                        except Exception as error:
+                            discovery_failures += 1
+                            print(f"  ✗ Could not add {slug}: {type(error).__name__}")
+                            continue
+                    candidates[show.id] = show
+
+            with metrics.stage("candidate_selection"):
+                calendar_urls = discovery.get("current_urls", set()) | discovery.get("archive_urls", set())
+                shows, candidate_count, skipped, deferred, duplicates = await refresh_database(
+                    select_refresh_shows, years, candidates, calendar_urls, limit, force
                 )
-
-                shows = [
-                    show
-                    for show in all_shows
-                    if (
-                        show.seasons_last_fetched is None
-                        or show.seasons_last_fetched
-                        < fresh_cutoff
-                    )
-                ]
-
-                skipped_count = (
-                    len(all_shows) - len(shows)
-                )
-
-            shows = sorted(
-                shows,
-                key=lambda show: show.id,
-            )
-
-            if limit is not None:
-                shows = shows[:limit]
-
-            print(
-                f"Known {year} shows: "
-                f"{len(year_shows)}"
-            )
-
-            print(
-                f"Total unique candidate shows: "
-                f"{len(all_shows)}"
-            )
-
-            if force:
-                print(
-                    "Force refresh enabled; "
-                    "freshness window ignored."
-                )
-            else:
-                print(
-                    f"Skipping {skipped_count} shows "
-                    f"refreshed in the last "
-                    f"{TV_REFRESH_FRESHNESS_HOURS} hours."
-                )
-
-            print(
-                f"Shows to refresh: "
-                f"{len(shows)}\n"
-            )
-
-            # -------------------------
-            # Refresh seasons
-            # -------------------------
-
-            print(
-                f"Fetching up to "
-                f"{TV_REFRESH_CONCURRENCY} "
-                f"shows concurrently...\n"
-            )
-
-            (
-                success_count,
-                failure_count,
-            ) = await refresh_show_batch(
-                session=session,
-                mc=mc,
-                shows=shows,
-            )
-
-            print()
-            print("Refresh complete.")
-            print(
-                f"Successful: {success_count}"
-            )
-            print(
-                f"Failed:     {failure_count}"
-            )
-
+            successes, failures = await refresh_show_batch(mc, shows, metrics, force, progress)
+            summary = dict(candidate_shows=candidate_count, skipped_shows=skipped,
+                deferred_shows=deferred, duplicate_year_memberships=duplicates,
+                successes=successes, failures=failures + discovery_failures,
+                http_requests=sum(v for k, v in metrics.requests.items() if k != "enriched_dates"),
+                enriched_dates=metrics.requests["enriched_dates"],
+                duration=perf_counter() - metrics.started,
+                requests=dict(metrics.requests), timings=dict(metrics.seconds), database=metrics.database)
+            print("TV refresh summary:", summary)
+            return summary
     finally:
+        for name, original in metrics.originals.items():
+            setattr(mc, name, original)
         await mc.close()
 
 
+def save_movies(movies):
+    rows = []
+    now = refresh_now()
+    for movie_id in sorted(movies):
+        movie = movies[movie_id]
+        score = movie.critic_score_summary
+        rows.append(dict(
+            id=movie.id, title=movie.title, slug=movie.slug,
+            release_year=movie.premiere_year, release_date=movie.release_date,
+            metascore=score.score if score else None,
+            review_count=score.review_count if score else None,
+            positive_count=score.positive_count if score else None,
+            neutral_count=score.neutral_count if score else None,
+            negative_count=score.negative_count if score else None,
+            last_fetched=now,
+        ))
+    with SessionLocal.begin() as session:
+        bulk_upsert(session, MovieRecord, rows)
+
+
 async def sync_movies(year: int):
-    init_db()
+    await refresh_database(init_db)
     mc = MetacriticClient()
 
     try:
@@ -813,79 +834,64 @@ async def sync_movies(year: int):
             f"{len(combined)}"
         )
 
-        with SessionLocal() as session:
-            for movie in combined.values():
-                score = movie.critic_score_summary
-
-                record = MovieRecord(
-                    id=movie.id,
-                    title=movie.title,
-                    slug=movie.slug,
-                    release_year=movie.premiere_year,
-                    release_date=movie.release_date,
-                    metascore=(
-                        score.score
-                        if score else None
-                    ),
-                    review_count=(
-                        score.review_count
-                        if score else None
-                    ),
-                    positive_count=(
-                        score.positive_count
-                        if score else None
-                    ),
-                    neutral_count=(
-                        score.neutral_count
-                        if score else None
-                    ),
-                    negative_count=(
-                        score.negative_count
-                        if score else None
-                    ),
-                    last_fetched=datetime.now(),
-                )
-
-                session.merge(record)
-
-            session.commit()
+        await refresh_database(save_movies, combined)
 
         print(
             f"\nSaved {len(combined)} "
             f"{year} movies."
         )
 
+        return len(combined)
+
     finally:
         await mc.close()
+
+async def refresh_tv(years, limit=None, force=False, progress=None):
+    """Refresh TV once across all selected years, preserving show deduplication."""
+    started = perf_counter()
+    years = sorted(set(years))
+    if not years:
+        raise ValueError("Select at least one year")
+    summary = await refresh(year=years[0], years=years, limit=limit,
+                            force=force, progress=progress)
+    summary.update(years=years, total_duration=perf_counter() - started)
+    return summary
+
+
+async def refresh_movies(years, progress=None):
+    """Sync each selected movie year once using the existing two-way Finder crawl."""
+    started = perf_counter()
+    years = sorted(set(years))
+    if not years:
+        raise ValueError("Select at least one year")
+    movie_counts = {}
+    for index, movie_year in enumerate(years, start=1):
+        if progress:
+            progress(f"Movies: refreshing {movie_year} ({index}/{len(years)} years)…")
+        movie_counts[movie_year] = await sync_movies(movie_year)
+    return dict(years=years, movies_updated=sum(movie_counts.values()),
+                movies_by_year=movie_counts, failures=0,
+                total_duration=perf_counter() - started)
+
 
 async def refresh_all(
     year: int,
     limit: int | None = None,
     force: bool = False,
+    years=None,
+    progress=None,
 ):
-    print("=" * 60)
-    print(f"REFRESHING TV DATA FOR {year}")
-    print("=" * 60)
-    print()
-
-    await refresh(
-        year=year,
-        limit=limit,
-        force=force,
-    )
-
-    print()
-    print("=" * 60)
-    print(f"REFRESHING MOVIE DATA FOR {year}")
-    print("=" * 60)
-    print()
-
-    await sync_movies(year)
-
-    print()
-    print("=" * 60)
-    print("FULL REFRESH COMPLETE")
-    print("=" * 60)
+    """Combined refresh retained for the CLI and explicit combined workflows."""
+    started = perf_counter()
+    years = sorted(set(years if years is not None else [year]))
+    summary = await refresh_tv(years, limit=limit, force=force, progress=progress)
+    movies = await refresh_movies(years, progress=progress)
+    summary.update(movies_updated=movies["movies_updated"],
+                   movies_by_year=movies["movies_by_year"],
+                   failures=summary.get("failures", 0) + movies["failures"],
+                   total_duration=perf_counter() - started)
+    print("Refresh complete.")
+    return summary
 
 async def sync_movie_range(
     start_year: int,
@@ -896,17 +902,8 @@ async def sync_movie_range(
             "Start year must be before end year."
         )
 
-    for year in range(
-        start_year,
-        end_year + 1,
-    ):
-        print()
-        print("=" * 60)
-        print(f"SYNCING MOVIES FOR {year}")
-        print("=" * 60)
-        print()
+    return await refresh_movies(range(start_year, end_year + 1))
 
-        await sync_movies(year)
 
 async def fetch_backfill_date(mc, season_id, show_slug, season_slug):
     """Fetch one season date, retrying transient backend failures."""
@@ -1027,7 +1024,7 @@ def parse_args():
     parser.add_argument(
         "--year",
         type=int,
-        default=datetime.now().year,
+        default=refresh_now().year,
         help="Year to refresh (default: current year)",
     )
 

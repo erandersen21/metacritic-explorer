@@ -3,13 +3,19 @@ from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.engine import Engine
 
 from metacritic.database import (
+    LetterboxdFilm,
+    LetterboxdImport,
     MovieRecord,
     SeasonRecord,
     SessionLocal,
     ShowRecord,
+    init_db,
 )
+
+from metacritic.letterboxd import import_zip, confirm_match, reconcile, matching_diagnostics, MAX_ZIP
 
 from stats import (
     calculate_distribution_stats,
@@ -19,7 +25,7 @@ from stats import (
     score_quintile_label,
 )
 
-from sync import refresh_all
+from sync import refresh_movies, refresh_tv
 
 
 # =========================================================
@@ -40,6 +46,16 @@ current_year = datetime.now().year
 # =========================================================
 # Data loading
 # =========================================================
+
+@st.cache_resource(hash_funcs={Engine: id})
+def initialize_schema(bind):
+    init_db(bind)
+    return True
+
+
+with SessionLocal() as schema_session:
+    initialize_schema(schema_session.get_bind())
+
 
 @st.cache_data
 def load_seasons() -> pd.DataFrame:
@@ -113,18 +129,24 @@ def load_seasons() -> pd.DataFrame:
 @st.cache_data
 def load_movies() -> pd.DataFrame:
     with SessionLocal() as session:
-        rows = (
-            session.query(MovieRecord)
-            .all()
-        )
+        reconcile(session)
+        session.commit()
+        personal = {f.movie_id: f for f in session.query(LetterboxdFilm).filter_by(active=True).all()
+                    if f.movie_id is not None}
+        rows = session.query(MovieRecord).all()
 
     data = []
 
     for movie in rows:
+        film = personal.get(movie.id)
         data.append(
             {
                 "Title": movie.title,
                 "Release": movie.release_date,
+                "Watched": bool(film and film.watched),
+                "Your rating": float(film.rating) if film and film.rating else None,
+                "Watchlist": bool(film and film.watchlist),
+                "Letterboxd": film.url if film else None,
                 "Year": movie.release_year,
                 "Metascore": movie.metascore,
                 "Reviews": movie.review_count,
@@ -139,6 +161,90 @@ def load_movies() -> pd.DataFrame:
         )
 
     return pd.DataFrame(data)
+
+
+def render_letterboxd():
+    with st.expander("Letterboxd integration", expanded=False):
+        st.caption("Local imported snapshot, not live Letterboxd account data. No login or network access. "
+                   "Unmatched films may be outside the local Metacritic catalog. "
+                   "Unwatched means no watched record in the imported data.")
+        with SessionLocal() as session:
+            imported = session.get(LetterboxdImport, 1)
+            st.write(f"Last successful import: {imported.imported_at:%Y-%m-%d %H:%M:%S} UTC"
+                     if imported else "No Letterboxd snapshot imported yet.")
+        if report := st.session_state.pop("letterboxd_import_report", None):
+            st.success("Letterboxd snapshot imported.")
+            if report["missing"]:
+                st.warning("Missing files; previous data retained where available: " + ", ".join(report["missing"]))
+        upload = st.file_uploader("Official Letterboxd account-export ZIP (maximum 50 MB)", type=["zip"],
+                                  key="letterboxd_zip")
+        st.caption("Supplied CSVs replace their previous snapshots. Missing CSVs retain previous data. "
+                   "Use a header-only CSV to clear a category. Diary ratings are historical; "
+                   "Your rating comes from ratings.csv.")
+        if st.button("Import Letterboxd snapshot", disabled=upload is None, key="letterboxd_import"):
+            try:
+                if upload.size > MAX_ZIP:
+                    raise ValueError("ZIP exceeds the 50 MB limit")
+                with SessionLocal() as session:
+                    missing = import_zip(session, upload.getvalue())
+                load_movies.clear()
+                st.session_state["letterboxd_import_report"] = {"missing": missing}
+                st.rerun()
+            except (ValueError, OSError) as error:
+                st.error(f"Import failed; previous snapshot preserved: {error}")
+        with SessionLocal() as session:
+            films = session.query(LetterboxdFilm).filter_by(active=True).order_by(LetterboxdFilm.title).all()
+            catalog = session.query(MovieRecord).order_by(MovieRecord.title).all()
+        if not films:
+            return
+        st.write(f"{len(films)} imported films · {sum(f.movie_id is not None for f in films)} matched")
+        diagnostics = matching_diagnostics(films, catalog)
+        missing = sum(d['Category'] == 'Likely missing from catalog' for d in diagnostics)
+        st.write(f"Matching diagnostics: {missing} likely missing from catalog · "
+                 f"{len(diagnostics) - missing} for manual review")
+        st.caption("Likely missing means no movies from that release year and no same-title candidate. "
+                   "A represented year may still be incomplete. Manual review includes alternate titles, "
+                   "different years, ambiguity, and saved unmatched decisions. No matching rules are changed.")
+        if diagnostics and st.checkbox("Show matching diagnostics by year and film", key="letterboxd_diagnostics"):
+            diagnostic_frame = pd.DataFrame(diagnostics)
+            counts = diagnostic_frame.groupby(['Year', 'Category'], dropna=False).size().unstack(fill_value=0)
+            st.dataframe(counts, alt="Unmatched Letterboxd films by release year and diagnostic category")
+            st.dataframe(diagnostic_frame, hide_index=True,
+                         alt="Unmatched Letterboxd films with reasons and same-title candidates")
+        review_all = st.checkbox("Include matched films for correction", key="letterboxd_review_all")
+        options = [f for f in films if review_all or f.movie_id is None]
+        if not options:
+            st.caption("All imported films have matches. Include matched films to review or correct them.")
+            return
+        by_key = {f.key: f for f in options}
+        key = st.selectbox("Imported film to review", list(by_key),
+            format_func=lambda k: f"{by_key[k].title} ({by_key[k].year or 'unknown year'}) · {k}",
+            key="letterboxd_review")
+        film = by_key[key]
+        st.link_button("Open imported Letterboxd link", film.url)
+        st.write(f"Current Metacritic ID: {film.movie_id or 'unmatched'} · "
+                 f"{'manual decision' if film.manual else 'automatic matching'}")
+        search = st.text_input("Search local Metacritic catalog for a match", value=film.title,
+                               key=f"letterboxd_search_{key}")
+        candidates = {m.id: m for m in catalog if search.casefold() in m.title.casefold()}
+        selected = st.selectbox("Metacritic match", [None] + list(candidates),
+            format_func=lambda mid: "Leave unmatched / clear match" if mid is None else
+                f"{candidates[mid].title} ({candidates[mid].release_year or 'unknown year'}) · ID {mid}",
+            key=f"letterboxd_candidate_{key}")
+        conflict = selected is not None and film.year != candidates[selected].release_year
+        allowed = st.checkbox("I confirm the different release years refer to the same film",
+                              key=f"letterboxd_year_override_{key}") if conflict else False
+        if conflict:
+            st.warning("Release years differ. Confirm explicitly before saving this match.")
+        if st.button("Save confirmed match decision", disabled=conflict and not allowed,
+                     key="letterboxd_confirm"):
+            try:
+                with SessionLocal() as session:
+                    confirm_match(session, key, selected, allow_year_conflict=allowed)
+                load_movies.clear()
+                st.rerun()
+            except ValueError as error:
+                st.error(str(error))
 
 
 # =========================================================
@@ -186,20 +292,84 @@ def render_stats_column(
     )
 
 
+def reload_local_data(key=None):
+    if key in (None, "tv"):
+        load_seasons.clear()
+    if key in (None, "movie"):
+        load_movies.clear()
+
+
+def run_period_refresh(key, years):
+    """Run before the next script pass so cached reads and widget state stay aligned."""
+    try:
+        period = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
+        content = "TV" if key == "tv" else "Movies"
+        with st.status(f"Refreshing {content} for {period}…", expanded=True) as status:
+            progress = st.empty()
+            if key == "tv":
+                result = asyncio.run(refresh_tv(years=years,
+                    force=st.session_state[f"{key}_full_refresh"], progress=progress.write))
+            else:
+                result = asyncio.run(refresh_movies(years=years, progress=progress.write))
+            status.update(label=f"{content} refresh finished for {period}", state="complete")
+        reload_local_data(key)
+        st.session_state[f"{key}_refresh_result"] = result
+        st.session_state.pop(f"{key}_refresh_error", None)
+    except Exception as error:
+        # A later stage can fail after earlier stages committed useful updates.
+        reload_local_data(key)
+        st.session_state.pop(f"{key}_refresh_result", None)
+        st.session_state[f"{key}_refresh_error"] = str(error)
+
+
+def render_period_refresh(key, label, years):
+    st.markdown(f"**Viewing: {label}**")
+    period = (str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}") if years else "selected period"
+    content = "TV" if key == "tv" else "Movies"
+    if key == "tv":
+        refresh_col, full_col, reload_col = st.columns([3, 1, 2])
+    else:
+        refresh_col, reload_col = st.columns([3, 2])
+    if key == "tv":
+        with full_col:
+            st.checkbox("Full Refresh", value=False, key=f"{key}_full_refresh",
+                help="Bypasses the TV freshness and date-enrichment caches and may take considerably longer.")
+    with refresh_col:
+        st.button(f"Refresh {content} {period}", type="primary",
+            key=f"{key}_refresh", disabled=not years,
+            on_click=run_period_refresh, args=(key, years))
+    with reload_col:
+        st.button("Reload local data", key=f"{key}_reload", on_click=reload_local_data, args=(key,),
+            help="Read the local database again without fetching from Metacritic.")
+    st.caption(f"Refresh updates {'TV seasons' if key == 'tv' else 'movies'} for every selected calendar year.")
+    if error := st.session_state.get(f"{key}_refresh_error"):
+        st.error(f"{content} refresh failed: {error}")
+    if result := st.session_state.get(f"{key}_refresh_result"):
+        refreshed = ", ".join(map(str, result["years"]))
+        counts = (f"TV shows updated: {result['successes']} · TV shows skipped: {result['skipped_shows']}"
+                  if key == "tv" else f"Movies updated: {result['movies_updated']}")
+        message = (f"Years refreshed: {refreshed} · {counts} · "
+            f"Failures: {result['failures']} · Total elapsed: {result['total_duration']:.1f}s")
+        (st.warning if result["failures"] else st.success)(message)
+        with st.expander("Refresh measurements"):
+            st.json(result)
+
+
 def select_date_population(df, date_column, key):
-    """Local-only date controls shared by the TV and movie tabs."""
+    """Use the same period for local filtering and the tab's refresh action."""
     mode = st.radio(
         "Date mode", ["Single year", "Date range"],
         horizontal=True, key=f"{key}_date_mode",
     )
-    years = sorted(df["Year"].dropna().astype(int).unique(), reverse=True)
-    default_year = current_year if current_year in years else (years[0] if years else current_year)
+    years = sorted(set(df["Year"].dropna().astype(int).unique()) | {current_year}, reverse=True)
+    default_year = current_year
     if mode == "Single year":
         selected_year = st.selectbox(
             "Year", years or [default_year],
             index=years.index(default_year) if years else 0,
             key=f"{key}_year",
         )
+        render_period_refresh(key, str(selected_year), [int(selected_year)])
         return df[df["Year"] == selected_year].copy(), selected_year, str(selected_year), False
 
     start_col, end_col = st.columns(2)
@@ -218,7 +388,9 @@ def select_date_population(df, date_column, key):
     label = f"{start:%b} {start.day}, {start.year} – {end:%b} {end.day}, {end.year}"
     if start > end:
         st.error("Start date must not be after end date.")
+        render_period_refresh(key, label, [])
         return df.iloc[:0].copy(), start.year, label, True
+    render_period_refresh(key, label, list(range(start.year, end.year + 1)))
     population, excluded = filter_date_range(df, date_column, start, end)
     if excluded:
         st.caption(
@@ -227,114 +399,6 @@ def select_date_population(df, date_column, key):
             "their inclusion in this range cannot be determined."
         )
     return population, start.year, label, True
-
-
-# =========================================================
-# Data controls
-# =========================================================
-
-control_col1, control_col2, control_col3 = st.columns(
-    [1, 1, 3]
-)
-
-with control_col1:
-    refresh_year = st.number_input(
-        "Refresh year",
-        min_value=1900,
-        max_value=current_year + 5,
-        value=current_year,
-        step=1,
-    )
-
-with control_col2:
-    st.write("")
-    st.write("")
-
-    reload_clicked = st.button(
-        "Reload local data"
-    )
-
-with control_col3:
-    st.write("")
-    st.write("")
-
-    refresh_clicked = st.button(
-        "Refresh from Metacritic",
-        type="primary",
-    )
-
-
-if reload_clicked:
-    load_seasons.clear()
-    load_movies.clear()
-
-    st.session_state["last_reload"] = (
-        datetime.now()
-    )
-
-    st.rerun()
-
-
-if refresh_clicked:
-    with st.spinner(
-        f"Refreshing {refresh_year} "
-        "TV and movie data..."
-    ):
-        try:
-            asyncio.run(
-                refresh_all(
-                    year=int(refresh_year)
-                )
-            )
-
-            load_seasons.clear()
-            load_movies.clear()
-
-            st.session_state["last_refresh"] = (
-                datetime.now()
-            )
-
-            st.session_state[
-                "refresh_success"
-            ] = True
-
-        except Exception as error:
-            st.session_state[
-                "refresh_error"
-            ] = str(error)
-
-    st.rerun()
-
-
-if st.session_state.pop(
-    "refresh_success",
-    False,
-):
-    st.success(
-        "Metacritic refresh completed successfully."
-    )
-
-
-if "refresh_error" in st.session_state:
-    st.error(
-        "Refresh failed: "
-        + st.session_state.pop(
-            "refresh_error"
-        )
-    )
-
-
-if "last_refresh" in st.session_state:
-    st.caption(
-        "Last Metacritic refresh: "
-        f"{st.session_state['last_refresh'].strftime('%I:%M:%S %p')}"
-    )
-
-elif "last_reload" in st.session_state:
-    st.caption(
-        "Local data reloaded at "
-        f"{st.session_state['last_reload'].strftime('%I:%M:%S %p')}"
-    )
 
 
 # =========================================================
@@ -355,6 +419,11 @@ tv_tab, movies_tab = st.tabs(
 
 with tv_tab:
     seasons = load_seasons()
+    if seasons.empty:
+        seasons = pd.DataFrame(columns=["Year", "Premiere"])
+    year_df, selected_year, tv_date_label, tv_range_mode = select_date_population(
+        seasons, "Premiere", "tv",
+    )
 
     if seasons.empty:
         st.warning(
@@ -362,14 +431,6 @@ with tv_tab:
         )
 
     else:
-        # -------------------------------------------------
-        # Year selection
-        # -------------------------------------------------
-
-        year_df, selected_year, tv_date_label, tv_range_mode = select_date_population(
-            seasons, "Premiere", "tv",
-        )
-
         # -------------------------------------------------
         # Search
         # -------------------------------------------------
@@ -832,7 +893,13 @@ with tv_tab:
 # =========================================================
 
 with movies_tab:
+    render_letterboxd()
     movies = load_movies()
+    if movies.empty:
+        movies = pd.DataFrame(columns=["Year", "Release"])
+    movie_df, selected_movie_year, movie_date_label, movie_range_mode = select_date_population(
+        movies, "Release", "movie",
+    )
 
     if movies.empty:
         st.warning(
@@ -842,17 +909,13 @@ with movies_tab:
 
     else:
         # -------------------------------------------------
-        # Year selection
-        # -------------------------------------------------
-
-        movie_df, selected_movie_year, movie_date_label, movie_range_mode = select_date_population(
-            movies, "Release", "movie",
-        )
-
-        # -------------------------------------------------
         # Search
         # -------------------------------------------------
 
+        watched_filter = st.selectbox("Letterboxd watched status", ["All", "Watched", "Unwatched"],
+                                      key="movie_watched")
+        watchlist_filter = st.selectbox("Letterboxd watchlist status", ["All", "On watchlist", "Not on watchlist"],
+                                       key="movie_watchlist")
         movie_search = (
             st.text_input(
                 "Search titles",
@@ -1072,6 +1135,11 @@ with movies_tab:
         # User filters
         # -------------------------------------------------
 
+        if watched_filter != "All":
+            movie_df = movie_df[movie_df["Watched"] == (watched_filter == "Watched")]
+        if watchlist_filter != "All":
+            movie_df = movie_df[movie_df["Watchlist"] == (watchlist_filter == "On watchlist")]
+
         if movie_search:
             movie_df = movie_df[
                 movie_df["Title"]
@@ -1263,6 +1331,10 @@ with movies_tab:
                 [
                     "Title",
                     "Release",
+                    "Watched",
+                    "Your rating",
+                    "Watchlist",
+                    "Letterboxd",
                     "Metascore",
                     "Score Quintile",
                     "Reviews",
@@ -1276,6 +1348,8 @@ with movies_tab:
             width="stretch",
             hide_index=True,
             column_config={
+                "Letterboxd": st.column_config.LinkColumn("Letterboxd", display_text="Open"),
+                "Your rating": st.column_config.NumberColumn("Your rating", format="%.1f"),
                 "Metacritic":
                     st.column_config.LinkColumn(
                         "Metacritic",

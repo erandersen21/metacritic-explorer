@@ -22,7 +22,7 @@ def main():
                 SeasonRecord.premiere_date < "2027-01-01",
             )
             .order_by(
-                SeasonRecord.review_count.desc()
+                SeasonRecord.review_count.desc().nulls_last()
             )
             .all()
         )

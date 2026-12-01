@@ -14,5 +14,35 @@ metacritic.db
 # macOS
 .DS_Store
 
-# Streamlit secrets, if we ever use them
+# Streamlit secrets
 .streamlit/secrets.toml
+# Local account exports and database sidecars
+*.zip
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+letterboxd-data/
+watched.csv
+ratings.csv
+diary.csv
+watchlist.csv
+# Extracted exports can contain arbitrary personal list/review filenames.
+*.csv
+*.sqlite-*
+*.sqlite3-*
+
+# Deployment credentials and private data backups
+.env
+.env.*
+*.pgpass
+.pgpass
+secrets.toml
+*.dump
+*.sql
+*.sql.gz
+*.db.*
+*.sqlite.*
+*.sqlite3.*
+letterboxd-export*/
+reports/

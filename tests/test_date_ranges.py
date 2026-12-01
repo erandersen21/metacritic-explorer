@@ -58,8 +58,8 @@ class DateRangeUITests(unittest.TestCase):
             session.commit()
         try:
             with patch("metacritic.database.SessionLocal", sessions), patch(
-                "sync.refresh_all"
-            ) as refresh, patch("httpx.AsyncClient.send", side_effect=AssertionError("Unexpected network")):
+                "sync.refresh_tv"
+            ) as refresh, patch("sync.refresh_movies") as movies_refresh, patch("httpx.AsyncClient.send", side_effect=AssertionError("Unexpected network")):
                 app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run()
                 self.assertFalse(app.exception)
                 for prefix in ["tv", "movie"]:
@@ -131,6 +131,7 @@ class DateRangeUITests(unittest.TestCase):
                 self.assertFalse(app.exception)
                 self.assertTrue(any("Missing: 2019" in w.value for w in app.warning))
                 refresh.assert_not_called()
+                movies_refresh.assert_not_called()
         finally:
             engine.dispose()
 
