@@ -95,6 +95,30 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['successes'], 1)
         self.client.get_season_page.assert_not_awaited()
 
+    async def test_corroborated_future_partial_replaces_copied_premiere(self):
+        from metacritic.database import DateEnrichmentRecord
+        from test_backfill_dates import page
+
+        with self.sessions.begin() as session:
+            for season_id in (1, 2):
+                session.get(SeasonRecord, season_id).premiere_date = "2024-01-01"
+            session.add(DateEnrichmentRecord(season_id=2, source_date="2030-09",
+                                             checked_at=sync.refresh_now()))
+        self.client.get_seasons.return_value.data.items[1].premiere_date = "2030-09"
+
+        # A response without the requested season identity leaves the precise date alone.
+        self.client.get_season_page.return_value = page("2030-09", 99)
+        await sync.refresh(2024)
+        with self.sessions.begin() as session:
+            self.assertEqual(session.get(SeasonRecord, 2).premiere_date, "2024-01-01")
+            session.get(ShowRecord, 1).seasons_last_fetched = None
+
+        self.client.get_season_page.return_value = page("2030-09", 2)
+        await sync.refresh(2024)
+        with self.sessions() as session:
+            self.assertEqual(session.get(SeasonRecord, 1).premiere_date, "2024-01-01")
+            self.assertEqual(session.get(SeasonRecord, 2).premiere_date, "2030-09")
+
     async def test_advertised_season_uses_recent_window(self):
         with self.sessions() as s:
             show = s.get(ShowRecord, 1)

@@ -70,7 +70,7 @@ class DateRangeUITests(unittest.TestCase):
                     app.date_input(key=f"{prefix}_end_date").set_value(date(2026, 10, 16))
                 app.run()
                 self.assertFalse(app.exception)
-                for table in app.dataframe:
+                for table in [app.tabs[0].dataframe[0], app.tabs[1].dataframe[0]]:
                     self.assertEqual(len(table.value), 2)
                     self.assertEqual(table.value["Reviews"].tolist(), [7, 6])
                     self.assertTrue(table.value["Metacritic"].str.startswith("https://www.metacritic.com/").all())

@@ -46,3 +46,22 @@ secrets.toml
 *.sqlite3.*
 letterboxd-export*/
 reports/
+
+# Local agent state and premiere-date repair artifacts
+/.agents/
+/.codex/
+season-date-*.json
+season-date-*.json.tmp
+neon-dry-run*.json
+neon-*-report*.json
+neon-checkpoint*
+*.backup
+*.pgdump
+backup-verification.json
+sqlite-comparison.json
+backup.contents
+backup.sha256
+final-verification.json
+production-before-mismatch.json
+production-after-mismatch.json
+backup-reverification-mismatch.json

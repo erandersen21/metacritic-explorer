@@ -53,11 +53,16 @@ For partial dates, use the individual season composer endpoint:
 
 `/composer/metacritic/pages/shows-seasons/{show_slug}/season/{season_slug}/web?contentOnly=true`
 
-The preferred enriched season premiere date is:
+Match the composer item to the requested season ID and require its type to be `season`.
+Use its premiere date or a compatible date from its explicitly numbered first episode.
+Keep an existing full date when it fits the season-specific partial date. Allow a partial date to
+replace a conflicting full date only when the season list and the matching composer season both
+exclude the stored date and agree on the replacement period. Guard the write against concurrent
+date changes. Preserve the stored full date when the evidence is incomplete or disagrees.
 
-`components[0].data.item.releaseDate`
-
-Never replace an existing full YYYY-MM-DD date with a less precise YYYY or YYYY-MM value.
+Normal TV refresh can make this correction when it revisits the show, including shows outside
+the original audit. For historical shows that routine refresh does not revisit, use the targeted
+audit and dry run in [SEASON_DATE_REPAIR.md](SEASON_DATE_REPAIR.md).
 
 ### Movies
 

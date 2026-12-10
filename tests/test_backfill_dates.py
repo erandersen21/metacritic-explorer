@@ -10,8 +10,11 @@ import sync
 from metacritic.database import Base, SeasonRecord
 
 
-def page(date):
-    return {"components": [{"data": {"item": {"releaseDate": date}}}]}
+def page(date, season_id=1):
+    return {"components": [
+        {"data": {"item": {"type": "show", "id": 999, "releaseDate": "1980-01-01"}}},
+        {"data": {"item": {"type": "season", "id": season_id, "premiereDate": date}}},
+    ]}
 
 
 class BackfillTests(unittest.IsolatedAsyncioTestCase):
@@ -44,7 +47,7 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
                 with sessions() as session:
                     session.get(SeasonRecord, 2).premiere_date = "2022-03-05"
                     session.commit()
-            return page("2021-04-05")
+            return page("2021-04-05", int(season.rsplit("-", 1)[1]))
 
         client = AsyncMock()
         client.get_season_page.side_effect = fetch
@@ -116,13 +119,22 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
             await sync.backfill_dates(2025, 2021)
 
     def test_extraction(self):
-        self.assertEqual(sync.extract_season_release_date(page("2021-02-03")), "2021-02-03")
-        for value in [None, 123, "2021", "2021-02"]:
-            self.assertIsNone(sync.extract_season_release_date(page(value)))
-        self.assertIsNone(sync.extract_season_release_date({"components": [None, {"data": None}]}))
-        self.assertIsNone(sync.extract_season_release_date({"components": [{"data": {"item": {
-            "episodes": [{"releaseDate": None}, {"releaseDate": "2021-02-10"}]
-        }}}]}))
+        for value in ["2021-02-03", "2021", "2021-02"]:
+            self.assertEqual(sync.extract_season_release_date(page(value), 1), value)
+        for value in [None, 123, "2021-02-30"]:
+            self.assertIsNone(sync.extract_season_release_date(page(value), 1))
+        self.assertIsNone(sync.extract_season_release_date(page("2021", 2), 1))
+        self.assertIsNone(sync.extract_season_release_date({"components": [None, {"data": None}]}, 1))
+        self.assertIsNone(sync.extract_season_release_date({"components": 1}, 1))
+
+        payload = page("2021-02")
+        season = payload["components"][1]["data"]["item"]
+        season["episodes"] = [{"episodeNumber": 2, "releaseDate": "2021-02-10"}]
+        self.assertEqual(sync.extract_season_release_date(payload, 1), "2021-02")
+        season["episodes"].append({"episodeNumber": 1, "releaseDate": "2021-02-03"})
+        self.assertEqual(sync.extract_season_release_date(payload, 1), "2021-02-03")
+        season["episodes"] = 1
+        self.assertEqual(sync.extract_season_release_date(payload, 1), "2021-02")
 
 
 if __name__ == "__main__":

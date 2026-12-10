@@ -156,11 +156,55 @@ class PostgresMigrationTests(unittest.TestCase):
         with patch("metacritic.database.SessionLocal", sessions):
             app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
         self.assertFalse(app.exception)
+        shows = app.tabs[2].dataframe[0].value
+        self.assertEqual(shows["Title"].tolist(), ["Example TV"])
+        self.assertEqual(shows["Released seasons"].tolist(), [1])
         with self.assertRaises(IntegrityError):
             with self.target.begin() as connection:
                 connection.execute(SeasonRecord.__table__.insert().values(
                     id=70, show_id=999, show_slug="missing", season_number=1,
                 ))
+
+    def test_corroborated_partial_replaces_full_date_on_postgres(self):
+        self.seed()
+        migrate(self.source, self.url, apply=True)
+        sessions = sessionmaker(self.target)
+        season_id = METACRITIC_SEASON_ID
+        result = SeasonListResponse.model_validate({"data": {"items": [
+            {"id": season_id, "title": "Season 2", "seasonNumber": 2, "premiereDate": "2030-09"}
+        ]}})
+        timestamp = datetime(2025, 7, 2)
+        with sessions.begin() as session:
+            sync.write_season_rows(session, [
+                (40, "example-tv", result, {}, {}, {season_id: "2025-03-10"})
+            ], timestamp)
+        with sessions.begin() as session:
+            self.assertEqual(session.get(SeasonRecord, season_id).premiere_date, "2030-09")
+            session.get(SeasonRecord, season_id).premiere_date = "2025-03-12"
+        with sessions.begin() as session:
+            sync.write_season_rows(session, [
+                (40, "example-tv", result, {}, {}, {season_id: "2025-03-10"})
+            ], timestamp)
+        with sessions() as session:
+            self.assertEqual(session.get(SeasonRecord, season_id).premiere_date, "2025-03-12")
+
+    def test_repair_plan_read_and_apply_on_postgres(self):
+        from repair_season_dates import apply_proposals, read_seasons, report_rows
+
+        self.seed()
+        migrate(self.source, self.url, apply=True)
+        with self.target.begin() as db:
+            db.exec_driver_sql("SET TRANSACTION READ ONLY")
+            row, = read_seasons(db)
+        correction = dict(id=row.id, show_id=row.show_id, slug=row.slug, number=row.number,
+                          premiere=row.premiere, season_list_date="2030", composer_date="2030-09",
+                          proposed_date="2030-09")
+        report = {"corrections": [correction]}
+        with self.target.begin() as db:
+            self.assertEqual(apply_proposals(db, [correction]), 1)
+            self.assertEqual(report_rows(db, report), ([row.id], [], []))
+            self.assertEqual(apply_proposals(db, [correction]), 0)
+            self.assertEqual(db.scalar(select(SeasonRecord.review_count)), 12)
 
     def test_orphan_rejection_leaves_destination_empty(self):
         with self.sqlite.begin() as connection:

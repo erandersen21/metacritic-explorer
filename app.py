@@ -15,6 +15,7 @@ from metacritic.database import (
     init_db,
 )
 
+from metacritic.show_stats import aggregate_shows, filter_and_sort_shows
 from metacritic.letterboxd import import_zip, confirm_match, reconcile, matching_diagnostics, MAX_ZIP
 
 from stats import (
@@ -54,14 +55,17 @@ def initialize_schema(bind):
 
 
 with SessionLocal() as schema_session:
-    initialize_schema(schema_session.get_bind())
+    database_bind = schema_session.get_bind()
+    initialize_schema(database_bind)
 
 
-@st.cache_data
-def load_seasons() -> pd.DataFrame:
-    with SessionLocal() as session:
+@st.cache_data(hash_funcs={Engine: id})
+def load_seasons(bind: Engine) -> pd.DataFrame:
+    with SessionLocal(bind=bind) as session:
         rows = (
             session.query(
+                ShowRecord.id.label('show_id'),
+                ShowRecord.slug.label('canonical_show_slug'),
                 ShowRecord.title,
                 SeasonRecord.show_slug,
                 SeasonRecord.season_number,
@@ -110,6 +114,8 @@ def load_seasons() -> pd.DataFrame:
 
         data.append(
             {
+                "Show ID": row.show_id,
+                "Show slug": row.canonical_show_slug,
                 "Title": row.title,
                 "Season": row.season_number,
                 "Premiere": premiere,
@@ -124,6 +130,12 @@ def load_seasons() -> pd.DataFrame:
         )
 
     return pd.DataFrame(data)
+
+
+@st.cache_data(max_entries=2, hash_funcs={Engine: id})
+def load_show_stats(bind: Engine, as_of: date) -> pd.DataFrame:
+    """Build lifetime stats, including coverage of known review counts."""
+    return aggregate_shows(load_seasons(bind), as_of)
 
 
 @st.cache_data
@@ -295,6 +307,7 @@ def render_stats_column(
 def reload_local_data(key=None):
     if key in (None, "tv"):
         load_seasons.clear()
+        load_show_stats.clear()
     if key in (None, "movie"):
         load_movies.clear()
 
@@ -405,10 +418,11 @@ def select_date_population(df, date_column, key):
 # Tabs
 # =========================================================
 
-tv_tab, movies_tab = st.tabs(
+tv_tab, movies_tab, shows_tab = st.tabs(
     [
         "TV Seasons",
         "Movies",
+        "TV Shows",
     ]
 )
 
@@ -418,7 +432,7 @@ tv_tab, movies_tab = st.tabs(
 # =========================================================
 
 with tv_tab:
-    seasons = load_seasons()
+    seasons = load_seasons(database_bind)
     if seasons.empty:
         seasons = pd.DataFrame(columns=["Year", "Premiere"])
     year_df, selected_year, tv_date_label, tv_range_mode = select_date_population(
@@ -1367,3 +1381,108 @@ with movies_tab:
                     ),
             },
         )
+
+
+with shows_tab:
+    st.button("Reload local data", key="shows_reload", on_click=reload_local_data, args=("tv",))
+    shows = load_show_stats(database_bind, date.today())
+
+    if shows.empty:
+        st.info("No released TV shows found in the local data.")
+    else:
+        search = st.text_input("Search show titles", key="shows_search")
+        sort_by = st.selectbox(
+            "Sort by",
+            ["Total reviews", "Reviews per released season", "Average Metascore",
+             "Derived weighted Metascore", "Released seasons"],
+            key="shows_sort",
+        )
+        with st.expander("Filters"):
+            mode = st.radio("Original premiere", ["All time", "Single year", "Date range"],
+                            key="shows_date_mode")
+            year = None
+            premiere_range = None
+            if mode == "Single year":
+                years = sorted(set(shows["Original premiere"].dropna().str[:4].astype(int))
+                               | {current_year}, reverse=True)
+                year = st.selectbox("Premiere year", years, key="shows_year")
+            elif mode == "Date range":
+                start_col, end_col = st.columns(2)
+                with start_col:
+                    start = st.date_input("Start date", date(current_year, 1, 1),
+                                          min_value=date(1, 1, 1), max_value=date(9999, 12, 31),
+                                          key="shows_start_date")
+                with end_col:
+                    end = st.date_input("End date", date(current_year, 12, 31),
+                                        min_value=date(1, 1, 1), max_value=date(9999, 12, 31),
+                                        key="shows_end_date")
+                premiere_range = (start, end)
+                st.caption("Date ranges include only shows with a full original premiere date.")
+
+            counts_col, averages_col = st.columns(2)
+            with counts_col:
+                min_seasons = st.number_input("Minimum released seasons", min_value=0,
+                                              value=None, key="shows_min_seasons")
+                min_reviewed = st.number_input("Minimum reviewed seasons", min_value=0,
+                                               value=None, key="shows_min_reviewed")
+                min_reviews = st.number_input("Minimum total critic reviews", min_value=0,
+                                              value=None, key="shows_min_reviews")
+            with averages_col:
+                min_average_reviews = st.number_input("Minimum reviews per released season",
+                                                      min_value=0.0, value=None, step=0.1,
+                                                      key="shows_min_average_reviews")
+                min_average_score = st.number_input("Minimum average Metascore", min_value=0.0,
+                                                     max_value=100.0, value=None, step=0.1,
+                                                     key="shows_min_average_score")
+
+            show_missing_counts = st.checkbox("Show missing review counts", key="shows_show_missing_counts")
+
+        with st.expander("How show statistics are calculated"):
+            st.markdown(
+                "- **Total reviews** adds known critic review counts across released regular seasons. "
+                "Totals and sentiment breakdowns can be partial when counts are missing. "
+                "A blank count means no value is known.\n"
+                "- **Reviews per released season** divides known reviews by all released regular seasons. "
+                "It is a lower-bound estimate when some counts are missing and stays blank when every "
+                "count is unknown. **Missing review counts** shows how many released seasons lack a count.\n"
+                "- **Reviews per reviewed season** averages seasons with a known positive review count. "
+                "It stays blank if there are none.\n"
+                "- **Average Metascore** gives each available season score equal weight. "
+                "**Derived weighted Metascore** uses the number of reviews as the weight and includes only "
+                "seasons with a valid score and a known positive review count. Both averages are calculated here.\n"
+                "- A season with a partial date counts once its entire premiere month or year has elapsed. "
+                "Seasons with missing or invalid dates are excluded from lifetime statistics. "
+                "Premiere filters use season 1 and keep the show's lifetime statistics."
+            )
+
+        if premiere_range and premiere_range[0] > premiere_range[1]:
+            st.error("Start date must not be after end date.")
+        else:
+            filtered = filter_and_sort_shows(
+                shows, search=search, year=year, premiere_range=premiere_range, sort_by=sort_by,
+                minimums={
+                    "Released seasons": min_seasons,
+                    "Reviewed seasons": min_reviewed,
+                    "Total reviews": min_reviews,
+                    "Reviews per released season": min_average_reviews,
+                    "Average Metascore": min_average_score,
+                },
+            )
+            st.caption(f"{len(filtered):,} shows")
+            if not show_missing_counts:
+                filtered = filtered.drop(columns="Missing review counts")
+            st.dataframe(
+                filtered,
+                hide_index=True,
+                key="shows_table",
+                alt="Lifetime critic statistics by TV show",
+                column_config={
+                    "Title": st.column_config.TextColumn(pinned=True),
+                    "Total reviews": st.column_config.NumberColumn(format="%d"),
+                    "Reviews per released season": st.column_config.NumberColumn(format="%.1f"),
+                    "Reviews per reviewed season": st.column_config.NumberColumn(format="%.1f"),
+                    "Average Metascore": st.column_config.NumberColumn(format="%.1f"),
+                    "Derived weighted Metascore": st.column_config.NumberColumn(format="%.1f"),
+                    "Metacritic": st.column_config.LinkColumn(display_text="Open"),
+                },
+            )

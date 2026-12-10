@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from threading import Lock
 from time import perf_counter
 
@@ -125,59 +125,55 @@ class RefreshMetrics:
 def date_precision(
     value: str | None,
 ) -> int:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str):
         return 0
-
-    if FULL_DATE_PATTERN.fullmatch(value):
-        return 3
-
-    if MONTH_DATE_PATTERN.fullmatch(value):
-        return 2
-
-    if YEAR_DATE_PATTERN.fullmatch(value):
-        return 1
-
+    for precision, pattern, suffix in (
+        (3, FULL_DATE_PATTERN, ""), (2, MONTH_DATE_PATTERN, "-01"), (1, YEAR_DATE_PATTERN, "-01-01"),
+    ):
+        if pattern.fullmatch(value):
+            try:
+                date.fromisoformat(value + suffix)
+            except ValueError:
+                return 0
+            return precision
     return 0
 
 
-def is_full_date(
-    value: str | None,
-) -> bool:
+def is_full_date(value: str | None) -> bool:
     return date_precision(value) == 3
 
 
-def extract_season_release_date(
-    page: dict,
-) -> str | None:
-    components = page.get("components") or []
+def dates_conflict(left: str | None, right: str | None) -> bool:
+    """Two valid date periods conflict if they do not overlap."""
+    return bool(date_precision(left) and date_precision(right)
+                and not left.startswith(right) and not right.startswith(left))
+
+
+def extract_season_release_date(page: dict, season_id: int) -> str | None:
+    """Use only the requested season item and its explicitly numbered first episode."""
+    components = page.get("components")
     if not isinstance(components, list):
         return None
-
-    def component_item(component):
-        if not isinstance(component, dict):
-            return {}
-        data = component.get("data")
-        if not isinstance(data, dict):
-            return {}
-        item = data.get("item")
-        return item if isinstance(item, dict) else {}
-
-    if components:
-        release_date = component_item(components[0]).get("releaseDate")
-        if is_full_date(release_date):
-            return release_date
-
-    # Only episode one is evidence of the premiere; later episodes are not.
     for component in components:
-        episodes = component_item(component).get("episodes")
-        if not isinstance(episodes, list) or not episodes:
+        if not isinstance(component, dict):
             continue
-        episode = episodes[0]
-        if not isinstance(episode, dict):
+        data = component.get("data")
+        item = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(item, dict) or item.get("type") != "season" or str(item.get("id")) != str(season_id):
             continue
-        release_date = episode.get("releaseDate")
-        if is_full_date(release_date):
-            return release_date
+        premiere = item.get("premiereDate")
+        if not date_precision(premiere):
+            premiere = item.get("releaseDate")
+        episodes = item.get("episodes")
+        if not isinstance(episodes, list):
+            return premiere if date_precision(premiere) else None
+        for episode in episodes:
+            if not isinstance(episode, dict) or str(episode.get("episodeNumber")) != "1":
+                continue
+            episode_date = episode.get("releaseDate")
+            if date_precision(episode_date) > date_precision(premiere) and not dates_conflict(premiere, episode_date):
+                return episode_date
+        return premiere if date_precision(premiere) else None
     return None
 
 
@@ -195,14 +191,14 @@ def bulk_upsert(session, model, rows, overrides=None):
         updates = {name: statement.excluded[name] for name in chunk[0]
                    if name not in table.primary_key.columns}
         if overrides:
-            updates.update(overrides(table, statement.excluded))
+            updates.update(overrides(table, statement.excluded, chunk))
         changed = or_(*(table.c[name].is_distinct_from(value) for name, value in updates.items()))
         session.execute(statement.on_conflict_do_update(
             index_elements=key, set_=updates, where=changed,
         ))
 
 
-def keep_precise_date(table, excluded):
+def keep_precise_date(table, excluded, chunk, corrections):
     def precision(column):
         return case(
             (and_(func.length(column) == 10, column.regexp_match(FULL_DATE_PATTERN.pattern)), 3),
@@ -210,7 +206,10 @@ def keep_precise_date(table, excluded):
             (and_(func.length(column) == 4, column.regexp_match(YEAR_DATE_PATTERN.pattern)), 1),
             else_=0,
         )
+    expected = {row["id"]: corrections[row["id"]] for row in chunk if row["id"] in corrections}
+    replace = [(table.c.premiere_date == case(expected, value=table.c.id), excluded.premiere_date)] if expected else []
     return {"premiere_date": case(
+        *replace,
         (precision(table.c.premiere_date) > precision(excluded.premiere_date),
          table.c.premiere_date),
         else_=excluded.premiere_date,
@@ -220,10 +219,14 @@ def keep_precise_date(table, excluded):
 def write_season_rows(session, results, now):
     seasons = {}
     attempts = {}
-    for show_id, slug, result, enriched, checked in results:
+    corrections = {}
+    for show_id, slug, result, enriched, checked, expected_dates in results:
+        corrections.update(expected_dates)
         for season in result.data.items:
             score = season.critic_score_summary
             date = enriched.get(season.id) or season.premiere_date
+            if not date_precision(date):
+                date = None
             previous = seasons.get(season.id)
             if previous and date_precision(previous["premiere_date"]) > date_precision(date):
                 date = previous["premiere_date"]
@@ -239,7 +242,8 @@ def write_season_rows(session, results, now):
         attempts.update({season_id: dict(season_id=season_id, source_date=date, checked_at=now)
                          for season_id, date in checked.items()})
     # A deterministic key order reduces lock conflicts between overlapping refreshes.
-    bulk_upsert(session, SeasonRecord, [seasons[key] for key in sorted(seasons)], keep_precise_date)
+    bulk_upsert(session, SeasonRecord, [seasons[key] for key in sorted(seasons)],
+                lambda table, excluded, chunk: keep_precise_date(table, excluded, chunk, corrections))
     bulk_upsert(session, DateEnrichmentRecord, [attempts[key] for key in sorted(attempts)])
 
 
@@ -247,7 +251,7 @@ def save_show_seasons(session, show, result, enriched_dates=None,
                       enrichment_attempts=None, mark_refreshed=True):
     now = refresh_now()
     write_season_rows(session, [(show.id, show.slug, result, enriched_dates or {},
-                                 enrichment_attempts or {})], now)
+                                 enrichment_attempts or {}, {})], now)
     if mark_refreshed:
         show.seasons_fetched = True
         show.seasons_last_fetched = now
@@ -292,6 +296,7 @@ async def fetch_show_seasons(
 
                 enriched_dates = {}
                 enrichment_attempts = {}
+                date_corrections = {}
                 enrichment_failed = False
 
                 for season in result.data.items:
@@ -304,9 +309,10 @@ async def fetch_show_seasons(
                         continue
 
                     cached = (date_cache or {}).get(season.id)
-                    if cached and not force:
-                        precise, source, checked = cached
-                        if is_full_date(precise):
+                    stored, source, checked = cached or (None, None, None)
+                    conflict = dates_conflict(stored, season.premiere_date)
+                    if not force and not conflict:
+                        if is_full_date(stored):
                             continue
                         if source == season.premiere_date and checked and refresh_now() - checked < timedelta(days=30):
                             continue
@@ -318,15 +324,16 @@ async def fetch_show_seasons(
 
                         enriched_date = (
                             extract_season_release_date(
-                                page
+                                page, season.id
                             )
                         )
 
                         enrichment_attempts[season.id] = season.premiere_date
-                        if enriched_date:
-                            enriched_dates[
-                                season.id
-                            ] = enriched_date
+                        if enriched_date and not dates_conflict(season.premiere_date, enriched_date):
+                            if date_precision(enriched_date) >= date_precision(season.premiere_date):
+                                enriched_dates[season.id] = enriched_date
+                            if conflict and dates_conflict(stored, enriched_date):
+                                date_corrections[season.id] = stored
 
                     except Exception as error:
                         enrichment_failed = True
@@ -345,6 +352,7 @@ async def fetch_show_seasons(
                     "result": result,
                     "enriched_dates": enriched_dates,
                     "enrichment_attempts": enrichment_attempts,
+                    "date_corrections": date_corrections,
                     "enrichment_failed": enrichment_failed,
                     "status": 200,
                     "error": None,
@@ -415,7 +423,7 @@ def commit_show_batch(fetched):
         now = refresh_now()
         write_season_rows(session, [
             (item["show_id"], shows[item["show_id"]], item["result"],
-             item["enriched_dates"], item["enrichment_attempts"])
+             item["enriched_dates"], item["enrichment_attempts"], item["date_corrections"])
             for item in fetched if item["show_id"] in shows
         ], now)
         refreshed = [item["show_id"] for item in fetched
@@ -912,7 +920,7 @@ async def fetch_backfill_date(mc, season_id, show_slug, season_slug):
             page = await mc.get_season_page(
                 canonicalize_slug(show_slug), season_slug,
             )
-            return season_id, extract_season_release_date(page), None
+            return season_id, extract_season_release_date(page, season_id), None
         except (httpx.HTTPStatusError, httpx.RequestError) as error:
             retryable = (
                 isinstance(error, httpx.RequestError)

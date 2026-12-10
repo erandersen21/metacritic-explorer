@@ -113,11 +113,59 @@ class RefreshUITests(unittest.TestCase):
             return dict(years=kwargs['years'], successes=1, skipped_shows=0,
                         movies_updated=1, failures=0, total_duration=.1)
         self.refresh.side_effect = update
+        self.assertEqual(self.app.radio(key="shows_date_mode").value, "All time")
+        self.assertEqual(self.app.selectbox(key="shows_sort").value, "Total reviews")
+        self.assertEqual(self.app.tabs[2].dataframe[0].value["Total reviews"].tolist(), [70])
         self.app.button(key='tv_refresh').click().run()
         self.assertFalse(self.app.exception)
         self.assertEqual(self.app.dataframe[0].value['Reviews'].tolist(), [88])
         self.assertEqual(self.app.dataframe[1].value['Reviews'].tolist(), [10])
+        self.assertEqual(self.app.tabs[2].dataframe[0].value["Total reviews"].tolist(), [148])
+        with self.sessions() as session:
+            session.get(SeasonRecord, 2020).review_count = 12
+            session.commit()
+        self.app.button(key="shows_reload").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(self.app.tabs[2].dataframe[0].value["Total reviews"].tolist(), [150])
+        self.refresh.assert_awaited_once()
         self.movies.assert_not_awaited()
+
+    def test_show_premiere_filters_keep_later_seasons(self):
+        app = self.app
+        app.radio(key="shows_date_mode").set_value("Single year").run()
+        app.selectbox(key="shows_year").set_value(2020).run()
+        self.assertEqual(app.tabs[2].dataframe[0].value["Total reviews"].tolist(), [70])
+        app.radio(key="shows_date_mode").set_value("Date range").run()
+        app.date_input(key="shows_start_date").set_value(date(2021, 1, 1))
+        app.date_input(key="shows_end_date").set_value(date(2021, 12, 31))
+        app.run()
+        self.assertTrue(app.tabs[2].dataframe[0].value.empty)
+        app.date_input(key="shows_start_date").set_value(date(2020, 1, 19))
+        app.date_input(key="shows_end_date").set_value(date(2020, 1, 19))
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.tabs[2].dataframe[0].value["Total reviews"].tolist(), [70])
+        app.number_input(key="shows_min_average_reviews").set_value(10.1).run()
+        self.assertTrue(app.tabs[2].dataframe[0].value.empty)
+        self.refresh.assert_not_awaited()
+        self.movies.assert_not_awaited()
+
+    def test_optional_review_count_coverage_and_lower_bound_filter(self):
+        app = self.app
+        with self.sessions() as session:
+            session.get(SeasonRecord, 2020).review_count = None
+            session.commit()
+        app.button(key="shows_reload").click().run()
+        self.assertNotIn("Missing review counts", app.tabs[2].dataframe[0].value)
+        app.checkbox(key="shows_show_missing_counts").check().run()
+        app.number_input(key="shows_min_average_reviews").set_value(8.5).run()
+        self.assertFalse(app.exception)
+        row = app.tabs[2].dataframe[0].value.iloc[0]
+        self.assertEqual(row["Missing review counts"], 1)
+        self.assertAlmostEqual(row["Reviews per released season"], 60 / 7)
+        self.assertEqual(row["Reviews per reviewed season"], 10)
+        app.number_input(key="shows_min_average_reviews").set_value(8.6).run()
+        self.assertTrue(app.tabs[2].dataframe[0].value.empty)
 
     def test_errors_and_partial_failures_are_visible(self):
         self.refresh.side_effect = RuntimeError('Backend unavailable')
