@@ -78,7 +78,9 @@ class RefreshIsolationTests(unittest.TestCase):
                         self.assertEqual(session.get(MovieRecord,year).review_count, 99 if key == 'movie' else 10)
                         self.assertEqual(session.get(SeasonRecord,year).review_count, 88 if key == 'tv' else 10)
                 if key == 'movie':
-                    self.assertEqual(len(requests), 4)
+                    upcoming = [r for r in requests if 'releaseType' in r.url.params]
+                    self.assertEqual(len(upcoming), int(date.today().year <= 2026))
+                    self.assertEqual(len(requests) - len(upcoming), 4)
                     self.assertEqual({(int(r.url.params['releaseYearMin']), r.url.params['sortBy'])
                         for r in requests}, {(y, direction) for y in [2025,2026]
                                               for direction in ['releaseDate','-releaseDate']})
@@ -98,3 +100,43 @@ class RefreshIsolationTests(unittest.TestCase):
 
     def test_movie_button_never_requests_or_writes_tv(self):
         self.exercise_tab('movie')
+
+    def test_upcoming_pages_shared_per_refresh_and_scoped_to_selected_years(self):
+        import asyncio
+        import sync
+
+        year = date.today().year
+        offsets = []
+        engine = create_engine('sqlite://', poolclass=StaticPool,
+                               connect_args={'check_same_thread': False})
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+
+        def respond(request):
+            params = request.url.params
+            if 'releaseType' not in params:
+                return httpx.Response(200, json={'data': {'items': [], 'totalResults': 0}})
+            self.assertEqual(params['releaseType'], 'coming-soon')
+            offset = int(params['offset'])
+            offsets.append(offset)
+            items = [dict(id=i, title=str(i), slug=str(i), premiereYear=year+i,
+                          releaseDate=f'{year+i}-12-31',
+                          criticScoreSummary={'score':68, 'reviewCount':47+len(offsets)})
+                     for i in ([2] if offset == 0 else [0,1])]
+            return httpx.Response(200, json={'data': {'items': items, 'totalResults': 52}})
+
+        client_type = httpx.AsyncClient
+        def client(**kwargs):
+            return client_type(**kwargs, transport=httpx.MockTransport(respond))
+
+        with patch('sync.SessionLocal', sessions), patch('sync.init_db'), patch(
+                'metacritic.client.httpx.AsyncClient', side_effect=client):
+            for count in (49, 51):
+                result = asyncio.run(sync.refresh_movies([year-1, year, year+1]))
+                self.assertEqual(result['movies_by_year'], {year-1:0, year:1, year+1:1})
+                with sessions() as session:
+                    self.assertIsNone(session.get(MovieRecord, 2))
+                    self.assertEqual(session.get(MovieRecord, 0).review_count, count)
+                    self.assertEqual(session.get(MovieRecord, 1).metascore, 68)
+        self.assertEqual(offsets, [0, 50, 0, 50])

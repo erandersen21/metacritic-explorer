@@ -786,7 +786,7 @@ def save_movies(movies):
         bulk_upsert(session, MovieRecord, rows)
 
 
-async def sync_movies(year: int):
+async def sync_movies(year: int, *, upcoming_cache=None):
     await refresh_database(init_db)
     mc = MetacriticClient()
 
@@ -825,6 +825,19 @@ async def sync_movies(year: int):
             **newest_by_id,
             **oldest_by_id,
         }
+
+        # Coming-soon Finder ignores year bounds. Share its pages only within
+        # this refresh, so each new run picks up pre-release review changes.
+        if year >= date.today().year:
+            if upcoming_cache is None:
+                upcoming_cache = {}
+            if "items" not in upcoming_cache:
+                upcoming_cache["items"] = await mc.get_all_movies(
+                    year=year, sort_by="releaseDate", upcoming=True,
+                )
+            for movie in upcoming_cache["items"]:
+                if movie.premiere_year == year:
+                    combined.setdefault(movie.id, movie)
 
         print()
         print(
@@ -873,10 +886,11 @@ async def refresh_movies(years, progress=None):
     if not years:
         raise ValueError("Select at least one year")
     movie_counts = {}
+    upcoming_cache = {}
     for index, movie_year in enumerate(years, start=1):
         if progress:
             progress(f"Movies: refreshing {movie_year} ({index}/{len(years)} years)…")
-        movie_counts[movie_year] = await sync_movies(movie_year)
+        movie_counts[movie_year] = await sync_movies(movie_year, upcoming_cache=upcoming_cache)
     return dict(years=years, movies_updated=sum(movie_counts.values()),
                 movies_by_year=movie_counts, failures=0,
                 total_duration=perf_counter() - started)

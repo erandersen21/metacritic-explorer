@@ -141,12 +141,14 @@ class MetacriticClient:
         offset: int = 0,
         limit: int = 50,
         sort_by: str = "-releaseDate",
+        *, upcoming: bool = False,
     ) -> MovieFinderResponse:
         response = await self.client.get(
             "/finder/metacritic/web",
             params={
                 "sortBy": sort_by,
                 "mcoTypeId": 2,
+                **({"releaseType": "coming-soon"} if upcoming else {}),
                 "offset": offset,
                 "limit": limit,
                 "releaseYearMin": year,
@@ -167,12 +169,13 @@ class MetacriticClient:
         year: int,
         sort_by: str = "-releaseDate",
         limit: int = 50,
+        *, upcoming: bool = False,
     ) -> list[Movie]:
         first_page = await self.get_movies(
             year=year,
             offset=0,
             limit=limit,
-            sort_by=sort_by,
+            sort_by=sort_by, upcoming=upcoming,
         )
 
         total = first_page.data.total_results
@@ -180,7 +183,7 @@ class MetacriticClient:
 
         print(
             f"Metacritic reports {total} "
-            f"movie results for {year}."
+            f"movie results for {'upcoming releases' if upcoming else year}."
         )
 
         offset = limit
@@ -190,7 +193,7 @@ class MetacriticClient:
                 year=year,
                 offset=offset,
                 limit=limit,
-                sort_by=sort_by,
+                sort_by=sort_by, upcoming=upcoming,
             )
 
             movies.extend(page.data.items)

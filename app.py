@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -926,6 +926,11 @@ with movies_tab:
         # Search
         # -------------------------------------------------
 
+        release_status = st.selectbox(
+            "Release status", ["All movies", "Released only", "Upcoming only"],
+            key="movie_release_status",
+            help="Movies opening today count as released. Only All movies includes unknown dates.",
+        )
         watched_filter = st.selectbox("Letterboxd watched status", ["All", "Watched", "Unwatched"],
                                       key="movie_watched")
         watchlist_filter = st.selectbox("Letterboxd watchlist status", ["All", "On watchlist", "Not on watchlist"],
@@ -1148,6 +1153,12 @@ with movies_tab:
         # -------------------------------------------------
         # User filters
         # -------------------------------------------------
+
+        if release_status != "All movies":
+            today = date.today()
+            start, end = ((date.min, today) if release_status == "Released only"
+                          else (today + timedelta(days=1), date.max))
+            movie_df, _ = filter_date_range(movie_df, "Release", start, end)
 
         if watched_filter != "All":
             movie_df = movie_df[movie_df["Watched"] == (watched_filter == "Watched")]

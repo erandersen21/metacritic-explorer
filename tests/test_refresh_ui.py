@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from streamlit import cache_data
 from streamlit.testing.v1 import AppTest
 
 from metacritic.database import Base, MovieRecord, SeasonRecord, ShowRecord
@@ -42,6 +43,7 @@ class RefreshUITests(unittest.TestCase):
         self.assertFalse(self.app.exception)
 
     def tearDown(self):
+        cache_data.clear()
         for p in reversed(self.patches): p.stop()
         self.engine.dispose()
 
@@ -197,3 +199,31 @@ class RefreshUITests(unittest.TestCase):
         self.assertTrue(any('TV shows updated: 1' in m.value for m in self.app.success))
         self.assertTrue(any('Movies unavailable' in m.value for m in self.app.error))
         self.assertFalse(any('TV unavailable' in m.value for m in self.app.error))
+
+    def test_movie_status_uses_full_dates_and_intersects_range(self):
+        from datetime import timedelta
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        with self.sessions.begin() as session:
+            for i, day in enumerate([today, tomorrow, None]):
+                session.add(MovieRecord(id=3000+i, title=f'Boundary {i}', slug=f'b-{i}',
+                    release_year=(day or today).year, release_date=day.isoformat() if day else None,
+                    metascore=70, review_count=41))
+        app = self.app
+        app.button(key='movie_reload').click().run()
+        app.text_input(key='movie_search').set_value('Boundary').run()
+        def titles():
+            self.assertFalse(app.exception)
+            return set(app.tabs[1].dataframe[0].value['Title'])
+        self.assertEqual(app.selectbox(key='movie_release_status').value, 'All movies')
+        self.assertIn('Boundary 2', titles())
+        app.selectbox(key='movie_release_status').set_value('Released only').run()
+        self.assertEqual(titles(), {'Boundary 0'})
+        app.radio(key='movie_date_mode').set_value('Date range').run()
+        app.date_input(key='movie_start_date').set_value(today)
+        app.date_input(key='movie_end_date').set_value(tomorrow)
+        app.selectbox(key='movie_release_status').set_value('Upcoming only').run()
+        self.assertEqual(titles(), {'Boundary 1'})
+        app.date_input(key='movie_end_date').set_value(today).run()
+        self.assertEqual(titles(), set())
+        self.movies.assert_not_awaited()

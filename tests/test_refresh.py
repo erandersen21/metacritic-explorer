@@ -204,7 +204,7 @@ class CombinedRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['years'], [2026])
             self.assertEqual(result['movies_updated'], 8)
             self.assertFalse(tv.call_args.kwargs['force'])
-            movies.assert_awaited_once_with(2026)
+            movies.assert_awaited_once_with(2026, upcoming_cache={})
             movies.side_effect = RuntimeError('movie request failed')
             with self.assertRaisesRegex(RuntimeError, 'movie request failed'):
                 await sync.refresh_all(2026)
