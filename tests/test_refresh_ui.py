@@ -39,7 +39,8 @@ class RefreshUITests(unittest.TestCase):
                         patch('sync.refresh_movies', self.movies),
                         patch('httpx.AsyncClient.send', side_effect=AssertionError('Network forbidden'))]
         for p in self.patches: p.start()
-        self.app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run()
+        self.app_path = str(Path(__file__).resolve().parents[1] / 'app.py')
+        self.app = AppTest.from_file(self.app_path).run()
         self.assertFalse(self.app.exception)
 
     def tearDown(self):
@@ -56,6 +57,40 @@ class RefreshUITests(unittest.TestCase):
         else:
             self.assertNotIn('force', call)
         self.assertTrue(callable(call['progress']))
+
+    def test_tab_bookmarks_and_invalid_default(self):
+        labels = ['TV Seasons', 'Movies', 'TV Shows']
+        self.assertEqual([tab.label for tab in self.app.tabs], labels)
+        self.assertEqual(self.app.session_state['tab'], 'TV Seasons')
+        for label in [*labels, 'unknown']:
+            with self.subTest(label=label):
+                app = AppTest.from_file(self.app_path)
+                app.query_params = {'tab': label, 'source': 'saved'}
+                app.run()
+                self.assertFalse(app.exception)
+                expected = label if label in labels else 'TV Seasons'
+                self.assertEqual(app.session_state['tab'], expected)
+                self.assertEqual(app.query_params.get('tab', 'TV Seasons'), expected)
+                self.assertEqual(app.query_params['source'], 'saved')
+        self.refresh.assert_not_called()
+        self.movies.assert_not_called()
+
+    def test_tab_persists_across_refresh_and_reload(self):
+        app = self.app
+        app.query_params = {'source': 'saved'}
+        app.run()
+        # AppTest has no tab click method. Change the bound widget state.
+        app.session_state['tab'] = 'Movies'
+        app.run()
+        self.refresh.assert_not_called()
+        self.movies.assert_not_called()
+        for action in ['movie_refresh', 'movie_reload']:
+            app.button(key=action).click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state['tab'], 'Movies')
+            self.assertEqual(app.query_params, {'tab': 'Movies', 'source': 'saved'})
+        self.movies.assert_awaited_once()
+        self.refresh.assert_not_called()
 
     def test_single_year_and_independent_tab_actions(self):
         app = self.app

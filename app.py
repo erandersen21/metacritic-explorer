@@ -423,7 +423,9 @@ tv_tab, movies_tab, shows_tab = st.tabs(
         "TV Seasons",
         "Movies",
         "TV Shows",
-    ]
+    ],
+    key="tab",
+    bind="query-params",
 )
 
 
